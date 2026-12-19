@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "primaryLocation": {
+      "value": "eastus"
+    },
+    "secondaryLocation": {
+      "value": "centralus"
+    },
+    "vmsPerTier": {
+      "value": 2
+    },
+    "vmSize": {
+      "value": "Standard_B2ats_v2"
+    },
+    "adminUsername": {
+      "value": "vmadmin"
+    },
+    "adminPassword": {
+      "value": "123#ntms123#"
+    },
+    "dbPort": {
+      "value": 5432
+    },
+    "studentName": {
+      "value": "NTMS Student Workspace"
+    }
+  }
+}

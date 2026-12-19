@@ -1,0 +1,1023 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "NTMS Cloud BCDR Multi-Region 3-Tier Template (ntmscloud.in)",
+      "version": "1.3.0"
+    },
+    "description": "NTMS Cloud Solutions (https://ntmscloud.in) BCDR Multi-Region 3-Tier Architecture. Supports Active-Passive (DR Failover & Role Switch) and Active-Active (Multi-Region Performance Routing) scenarios with cross-region VNet Peering, Traffic Manager / Front Door Public IP health probes (Port 80), DB replication (PostgreSQL 0.0.0.0:5432), dynamic ARM region parameter injection, active/passive R/W enforcement, >1000 records 5s WAN cross-region delay simulation, Record Sync Time matrix column, structured colorful records table, and interactive NTMS Cloud BCDR Control & Tracer UI."
+  },
+  "parameters": {
+    "studentName": {
+      "type": "string",
+      "metadata": {
+        "description": "Student Name executing this BCDR Lab (Displayed at top center of Web Portal)."
+      }
+    },
+    "primaryLocation": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Primary Azure Region for Location 1 (Defaults to Resource Group location)."
+      }
+    },
+    "secondaryLocation": {
+      "type": "string",
+      "defaultValue": "centralus",
+      "metadata": {
+        "description": "Secondary Azure Region for Location 2 (e.g. centralus, westus, australiaeast)."
+      }
+    },
+    "vmsPerTier": {
+      "type": "int",
+      "defaultValue": 2,
+      "allowedValues": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "metadata": {
+        "description": "Number of VMs to deploy per tier in Primary Region (Secondary DR Region deploys cost-optimized 1 Web VM, 1 App VM, and 1 DB VM)."
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_B2ats_v2",
+      "metadata": {
+        "description": "VM SKU Size for Linux VMs."
+      }
+    },
+    "adminUsername": {
+      "type": "string",
+      "defaultValue": "vmadmin",
+      "metadata": {
+        "description": "Administrator username for all VMs."
+      }
+    },
+    "adminPassword": {
+      "type": "securestring",
+      "metadata": {
+        "description": "Administrator password for all VMs (12+ characters, uppercase, lowercase, number, special character)."
+      }
+    },
+    "dbPort": {
+      "type": "int",
+      "defaultValue": 5432,
+      "metadata": {
+        "description": "Standard SQL Database port allowed from App tier to DB tier (Default: 5432)."
+      }
+    }
+  },
+  "variables": {
+    "vnetPrimaryName": "vnet-bcdr-primary",
+    "vnetPrimaryPrefix": "10.1.0.0/16",
+    "vnetSecondaryName": "vnet-bcdr-secondary",
+    "vnetSecondaryPrefix": "10.2.0.0/16",
+    "webSubnetName": "snet-web",
+    "webSubnetPrefixP": "10.1.1.0/24",
+    "webSubnetPrefixS": "10.2.1.0/24",
+    "appSubnetName": "snet-app",
+    "appSubnetPrefixP": "10.1.2.0/24",
+    "appSubnetPrefixS": "10.2.2.0/24",
+    "dbSubnetName": "snet-db",
+    "dbSubnetPrefixP": "10.1.3.0/24",
+    "dbSubnetPrefixS": "10.2.3.0/24",
+    "webNsgNameP": "nsg-web-primary",
+    "webNsgNameS": "nsg-web-secondary",
+    "appNsgNameP": "nsg-app-primary",
+    "appNsgNameS": "nsg-app-secondary",
+    "dbNsgNameP": "nsg-db-primary",
+    "dbNsgNameS": "nsg-db-secondary",
+    "linuxImage": {
+      "publisher": "Canonical",
+      "offer": "0001-com-ubuntu-server-jammy",
+      "sku": "22_04-lts-gen2",
+      "version": "latest"
+    },
+    "linuxConfiguration": {
+      "disablePasswordAuthentication": false
+    },
+    "webCustomDataP": "#!/bin/bash\nexec > /var/log/custom-data.log 2>&1\nwhile fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do sleep 5; done\nDEBIAN_FRONTEND=noninteractive apt-get update -y\nDEBIAN_FRONTEND=noninteractive apt-get install -y nginx nodejs npm certbot python3-certbot-nginx openssl jq\n\n\nmkdir -p /etc/ssl/bcdr\nopenssl req -x509 -nodes -days 365 -newkey rsa:2048 \\\n  -keyout /etc/ssl/bcdr/bcdr.key \\\n  -out /etc/ssl/bcdr/bcdr.crt \\\n  -subj \"/CN=bcdr-web-vm/O=NTMS Cloud Solutions\"\n\ncat << 'EOF' > /etc/nginx/sites-available/default\nupstream app_servers {\n    server 10.1.2.4:4000 max_fails=1 fail_timeout=2s;\n    server 10.1.2.5:4000 max_fails=1 fail_timeout=2s;\n}\n\nserver {\n    listen 80 default_server;\n    listen [::]:80 default_server;\n    listen 443 ssl default_server;\n    listen [::]:443 ssl default_server;\n\n    ssl_certificate /etc/ssl/bcdr/bcdr.crt;\n    ssl_certificate_key /etc/ssl/bcdr/bcdr.key;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n    root /var/www/html;\n    index index.html;\n\n    server_name _;\n\n    location / {\n        try_files $uri $uri/ =404;\n    }\n\n    location /api {\n        proxy_pass http://app_servers;\n        proxy_next_upstream error timeout http_500 http_502 http_503;\n        proxy_connect_timeout 2s;\n        error_page 502 503 504 = @app_down;\n    }\n\n    location @app_down {\n        default_type application/json;\n        return 502 '{\"status\":\"ALL_APP_VMS_DOWN\",\"appVm\":\"None\",\"appIp\":\"10.1.2.4 & 10.1.2.5\",\"dbVm\":\"Unknown\",\"dbIp\":\"Unknown\",\"message\":\"All App Tier VMs in region are offline\"}';\n    }\n}\nEOF\n\ncat << 'EOF' > /var/www/html/index.html\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <title>NTMS Cloud \u2014 BCDR Multi-Region 3-Tier Tracer</title>\n    <style>\n        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 0; padding: 0; background-color: #f4f7f6; color: #333; }\n        .navbar { background: linear-gradient(135deg, #004b87 0%, #0078d4 100%); color: white; padding: 14px 28px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 10px rgba(0,0,0,0.15); }\n        .nav-brand { font-size: 20px; font-weight: bold; letter-spacing: 0.5px; display: flex; align-items: center; gap: 10px; }\n        .region-badge { background: rgba(255,255,255,0.25); padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: bold; text-transform: uppercase; }\n        .nav-link { color: #ffffff; text-decoration: none; font-size: 14px; font-weight: bold; padding: 7px 16px; border: 1.5px solid rgba(255,255,255,0.7); border-radius: 20px; transition: all 0.2s ease; background: rgba(255,255,255,0.1); }\n        .nav-link:hover { background: white; color: #004b87; }\n        \n        .container { padding: 25px 15px; }\n        .card { background: white; padding: 25px 30px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); max-width: 1400px; width: 95%; margin: 0 auto; border-top: 5px solid #0078d4; box-sizing: border-box; }\n        \n        h2 { color: #004b87; margin-top: 0; text-align: left; font-size: 22px; margin-bottom: 4px; }\n        .subtitle { text-align: left; color: #666; margin-bottom: 20px; font-size: 13px; }\n        \n        .bcdr-control-panel { background-color: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 10px; padding: 16px; box-sizing: border-box; }\n        .bcdr-header { display: flex; justify-content: space-between; align-items: center; font-weight: bold; font-size: 14px; color: #0f172a; margin-bottom: 10px; }\n        .mode-tag { background: #0284c7; color: white; padding: 3px 8px; border-radius: 12px; font-size: 11px; text-transform: uppercase; font-weight: bold; }\n        \n        .role-box { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 10px; font-weight: bold; }\n        .role-box.active-rw { background-color: #dcfce7; border: 1px solid #86efac; color: #166534; }\n        .role-box.passive-ro { background-color: #fef3c7; border: 1px solid #fde68a; color: #92400e; }\n        \n        .role-btn { width: 100%; margin-top: 5px; padding: 10px; font-size: 13px; font-weight: bold; border-radius: 6px; border: none; cursor: pointer; color: white; transition: all 0.2s; }\n        .btn-failover { background: linear-gradient(135deg, #d97706 0%, #b45309 100%); }\n        .btn-failback { background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%); }\n        .role-btn:hover { opacity: 0.9; transform: translateY(-1px); }\n\n        .flow-container { display: flex; flex-direction: column; gap: 10px; box-sizing: border-box; }\n        .vm-box { padding: 12px 14px; border-radius: 8px; font-size: 13px; border: 1px solid #e0e0e0; background-color: #fafafa; transition: background-color 0.3s, border-color 0.3s; }\n        .vm-box.online { background-color: #f0fdf4; border-color: #bbf7d0; }\n        .vm-box.failover { background-color: #fffbe6; border-color: #ffe58f; }\n        .vm-box.offline { background-color: #fef2f2; border-color: #fecaca; }\n        \n        .badge { padding: 3px 6px; border-radius: 4px; font-size: 10px; font-weight: bold; text-transform: uppercase; margin-right: 8px; }\n        .badge-success { background-color: #16a34a; color: white; }\n        .badge-warning { background-color: #d97706; color: white; }\n        .badge-error { background-color: #dc2626; color: white; }\n        .badge-purple { background-color: #7c3aed; color: white; }\n        \n        .arrow { text-align: center; font-size: 15px; color: #0078d4; font-weight: bold; margin: -2px 0; }\n        \n        button.tracer-btn { background: linear-gradient(135deg, #004b87 0%, #0078d4 100%); color: white; border: none; padding: 12px; border-radius: 8px; cursor: pointer; font-size: 15px; font-weight: bold; width: 100%; margin-top: 15px; box-shadow: 0 3px 10px rgba(0,120,212,0.2); transition: transform 0.2s ease; }\n        button.tracer-btn:hover { transform: translateY(-1px); }\n        \n        .status-banner { margin-top: 15px; padding: 12px; border-radius: 6px; font-weight: bold; text-align: center; font-size: 14px; }\n        .banner-success { background-color: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }\n        .banner-failover { background-color: #fef3c7; color: #92400e; border: 1px solid #fde68a; }\n        .banner-error { background-color: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }\n        \n        .latency-section { margin-top: 25px; }\n        .table-responsive { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: 10px; border: 1px solid #e2e8f0; border-radius: 8px; }\n        .custom-table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; background: white; }\n        .custom-table th { background-color: #f1f5f9; padding: 10px 12px; border-bottom: 2px solid #cbd5e1; color: #334155; font-weight: bold; white-space: nowrap; }\n        .custom-table td { padding: 10px 12px; border-bottom: 1px solid #e2e8f0; color: #1e293b; white-space: nowrap; }\n        .custom-table tr:nth-child(even) { background-color: #f8fafc; }\n        .ping-green { color: #16a34a; font-weight: bold; }\n        .ping-blue { color: #0284c7; font-weight: bold; }\n        .ping-purple { color: #7c3aed; font-weight: bold; }\n        \n        .data-sync-panel { margin-top: 25px; padding: 18px; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }\n        .sync-title { font-weight: bold; color: #1e293b; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }\n        .sync-input-group { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; }\n        .sync-input { flex: 1; min-width: 200px; padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }\n        .sync-btn { width: auto; margin-top: 0; padding: 9px 14px; font-size: 13px; cursor: pointer; border-radius: 6px; font-weight: bold; border: none; color: white; }\n        .btn-standard { background: #0078d4; }\n        .btn-batch { background: #7c3aed; }\n        \n        .layout-wrapper { display: grid; grid-template-columns: 1fr; gap: 25px; transition: all 0.3s ease; width: 100%; }\n        .layout-wrapper.with-sidebar { grid-template-columns: 1fr 340px; }\n        @media (max-width: 1024px) { .layout-wrapper.with-sidebar { grid-template-columns: 1fr; } }\n        \n        .rhs-sidebar { background: #ffffff; border: 1.5px solid #bae6fd; border-radius: 10px; padding: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.04); height: fit-content; box-sizing: border-box; }\n        \n        .footer { text-align: center; margin-top: 30px; font-size: 13px; color: #777; }\n        .footer a { color: #0078d4; text-decoration: none; font-weight: bold; }\n    </style>\n</head>\n<body>\n    <div class=\"navbar\">\n        <div class=\"nav-brand\">\n            \u2601\ufe0f NTMS Cloud BCDR Platform\n            <span class=\"region-badge\" id=\"nav-region-badge\">PRIMARY REGION</span>\n        </div>\n        <div style=\"font-size: 14px; font-weight: bold; color: #fbbf24; background: rgba(15, 23, 42, 0.7); padding: 5px 18px; border-radius: 20px; border: 1px solid #f59e0b; display: flex; align-items: center; gap: 8px;\">\n            \ud83c\udf93 Student Lab Workspace: <span id=\"student-name-display\" style=\"color: #ffffff;\">Loading...</span>\n        </div>\n        <a href=\"https://ntmscloud.in\" target=\"_blank\" rel=\"noopener\" class=\"nav-link\">\ud83c\udf10 ntmscloud.in \u2197</a>\n    </div>\n\n    <div class=\"container\">\n        <div class=\"card\">\n            <!-- Header Bar with Title and RHS Toggle Button -->\n            <div style=\"display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 15px; margin-bottom: 20px; border-bottom: 2px solid #f1f5f9; padding-bottom: 15px;\">\n                <div>\n                    <h2>\u26a1 NTMS Cloud \u2014 Multi-Region BCDR Control & Tracer</h2>\n                    <div class=\"subtitle\" style=\"margin-bottom: 0;\">Active-Passive DR Failover & Active-Active Replication Engine</div>\n                </div>\n                <button onclick=\"toggleRhsLabGuide()\" id=\"toggle-rhs-btn\" style=\"background: #e0f2fe; color: #0369a1; border: 1.5px solid #7dd3fc; padding: 8px 16px; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;\">\n                    \ud83d\udcd6 Hide Lab Instructions (RHS)\n                </button>\n            </div>\n\n            <!-- Main Layout Wrapper (LHS Content + RHS Sidebar) -->\n            <div class=\"layout-wrapper with-sidebar\" id=\"main-layout-wrapper\">\n                \n                <!-- LHS Main Content -->\n                <div class=\"lhs-content\" style=\"min-width: 0;\">\n                    \n                    <!-- BCDR Control Panel & 3-Tier Architecture Flow Grid -->\n                    <div style=\"display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 15px; margin-bottom: 20px;\">\n                        \n                        <!-- BCDR Control Panel -->\n                        <div class=\"bcdr-control-panel\">\n                            <div class=\"bcdr-header\">\n                                <span>\u2699\ufe0f BCDR Mode & Role Status</span>\n                                <span class=\"mode-tag\" id=\"bcdr-mode-tag\">Active-Passive</span>\n                            </div>\n\n                            <div style=\"margin: 10px 0; padding: 8px 10px; background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;\">\n                                <div style=\"font-weight: bold; color: #334155; font-size: 12px;\">Mode:</div>\n                                <div style=\"display: flex; gap: 6px;\">\n                                    <button onclick=\"switchBcdrMode('Active-Passive')\" id=\"mode-btn-ap\" style=\"padding: 5px 10px; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 11px; border: 1px solid #cbd5e1; transition: all 0.2s;\">\n                                        \u26a1 Active-Passive\n                                    </button>\n                                    <button onclick=\"switchBcdrMode('Active-Active')\" id=\"mode-btn-aa\" style=\"padding: 5px 10px; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 11px; border: 1px solid #cbd5e1; transition: all 0.2s;\">\n                                        \ud83d\udfe2 Active-Active\n                                    </button>\n                                </div>\n                            </div>\n                            \n                            <div class=\"role-box active-rw\" id=\"role-status-box\">\n                                <div><span id=\"current-region-name\">Loading...</span></div>\n                                <div id=\"current-role-badge\">\ud83d\udfe2 ACTIVE</div>\n                            </div>\n\n                            <div id=\"failover-control-area\">\n                                <button onclick=\"triggerRoleSwitch()\" class=\"role-btn btn-failover\" id=\"role-action-btn\">\n                                    \u26a1 Activate DR Failover \u2014 Promote Region\n                                </button>\n                            </div>\n                        </div>\n\n                        <!-- 3-Tier Architecture Flow -->\n                        <div class=\"flow-container\" style=\"background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 10px; padding: 14px;\">\n                            <div style=\"font-weight: bold; color: #0f172a; font-size: 13px; margin-bottom: 6px;\">\n                                \ud83c\udfd7\ufe0f 3-Tier Architecture Path Probe:\n                            </div>\n                            <div class=\"vm-box online\">\n                                <span class=\"badge badge-success\">ONLINE</span>\n                                <strong>Web Tier:</strong> <code>webvm-p-1</code> (<span id=\"flow-region-name\">Loading...</span>)\n                                <div style=\"font-size: 11px; color: #4b5563; margin-top: 2px;\">\u21b3 Traffic Manager Probe (Port 80)</div>\n                            </div>\n\n                            <div class=\"arrow\">\u2193 [Port 4000] \u2193</div>\n\n                            <div class=\"vm-box\" id=\"app-box\">\n                                <span class=\"badge\" id=\"app-badge\">TRACING...</span>\n                                <strong>App Tier Active:</strong> <code id=\"app-host\">appvm-1</code> (<code id=\"app-ip\">10.1.2.4</code>)\n                            </div>\n\n                            <div class=\"arrow\">\u2193 [Port 5432] \u2193</div>\n\n                            <div class=\"vm-box\" id=\"db-box\">\n                                <span class=\"badge\" id=\"db-badge\">TRACING...</span>\n                                <strong>DB Tier Active:</strong> <code id=\"db-host\">dbvm-1</code> (<code id=\"db-ip\">10.1.3.5</code>)\n                            </div>\n                        </div>\n                    </div>\n\n                    <!-- Health Tracer Button & Status Banner -->\n                    <button onclick=\"testApp()\" class=\"tracer-btn\">\u26a1 Run Regional Health & Failover Tracer</button>\n                    <div id=\"summary-banner\" class=\"status-banner banner-success\">\u2705 Click button above to trace 3-tier health</div>\n\n                    <!-- Active-Active Cross Region Replication & Structured Record Table -->\n                    <div class=\"data-sync-panel\">\n                        <div class=\"sync-title\">\n                            <span>\ud83d\udd04 Multi-Region Data Replication & Transactions</span>\n                            <span style=\"font-size: 11px; color: #0284c7; background: #e0f2fe; padding: 2px 8px; border-radius: 4px;\" id=\"replication-tag\">Region 1 \u21c4 Region 2 Peer Sync</span>\n                        </div>\n                        <div style=\"font-size: 12px; color: #64748b;\" id=\"sync-instructions\">Test real-time replication (>1000 records demo ~5s WAN delay):</div>\n                        \n                        <div class=\"sync-input-group\">\n                            <input type=\"text\" id=\"sync-data-input\" class=\"sync-input\" placeholder=\"Enter transaction item (e.g. Order #5002)...\">\n                            <button onclick=\"sendSyncData(1)\" class=\"sync-btn btn-standard\" id=\"submit-btn\">\u2795 Insert Single Record</button>\n                            <button onclick=\"sendSyncData(1250)\" class=\"sync-btn btn-batch\" id=\"batch-btn\">\ud83d\udce6 Insert Batch (>1000)</button>\n                        </div>\n                        <div id=\"sync-msg\" style=\"margin-top: 8px; font-size: 12px; font-weight: bold;\"></div>\n\n                        <!-- Structured Colorful Data Records Table -->\n                        <div style=\"margin-top: 15px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;\">\n                            <div style=\"font-weight: bold; color: #0f172a; font-size: 13px;\">\n                                \ud83d\udccb Replicated Database Records Log:\n                            </div>\n                            <button onclick=\"resetRecords()\" id=\"reset-records-btn\" style=\"background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; padding: 4px 10px; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 11px;\">\n                                \ud83d\uddd1\ufe0f Reset / Clear All Records\n                            </button>\n                        </div>\n                        \n                        <div class=\"table-responsive\">\n                            <table class=\"custom-table\">\n                                <thead>\n                                    <tr>\n                                        <th>Tx ID</th>\n                                        <th>Timestamp (IST)</th>\n                                        <th>Origin Region & VM</th>\n                                        <th>Record Volume</th>\n                                        <th>Transaction Item</th>\n                                        <th>Replication Status</th>\n                                    </tr>\n                                </thead>\n                                <tbody id=\"records-table-body\">\n                                    <tr><td colspan=\"6\" style=\"text-align: center; color: #64748b;\">Loading database records...</td></tr>\n                                </tbody>\n                            </table>\n                        </div>\n                    </div>\n\n                    <!-- Real Server-Side Latency & Record Sync Matrix -->\n                    <div class=\"latency-section\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 14px;\">\n                            \ud83d\udcca Server-Side Latency & Record Sync Matrix:\n                        </div>\n                        <div style=\"font-size: 12px; color: #64748b; margin-top: 2px;\">Real TCP socket probe metrics across Web VMs (Port 80):</div>\n                        <div class=\"table-responsive\">\n                            <table class=\"custom-table\">\n                                <thead>\n                                    <tr>\n                                        <th>Web VM Name</th>\n                                        <th>Region</th>\n                                        <th>Internal IP (Public IP)</th>\n                                        <th>Network Route Type</th>\n                                        <th>Socket Latency</th>\n                                        <th>Record Sync Delay</th>\n                                    </tr>\n                                </thead>\n                                <tbody id=\"latency-matrix-body\">\n                                    <tr><td colspan=\"6\" style=\"text-align: center; color: #64748b;\">Probing Web VMs...</td></tr>\n                                </tbody>\n                            </table>\n                        </div>\n                    </div>\n                </div> <!-- End lhs-content -->\n\n                <!-- RHS Student Lab Instructions Sidebar -->\n                <div class=\"rhs-sidebar\" id=\"rhs-lab-sidebar\">\n                    <div style=\"font-weight: bold; color: #0369a1; font-size: 14px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; border-bottom: 2px solid #e0f2fe; padding-bottom: 6px;\">\n                        <span>\ud83d\udcda Student Lab Guide</span>\n                        <button onclick=\"toggleRhsLabGuide()\" style=\"background: transparent; border: none; font-size: 14px; cursor: pointer; color: #64748b; font-weight: bold;\" title=\"Hide Sidebar\">\u2715</button>\n                    </div>\n\n                    <div style=\"margin-bottom: 10px; font-size: 12px; color: #334155; line-height: 1.4; background: #f0f9ff; padding: 8px 10px; border-radius: 6px; border: 1px solid #bae6fd;\">\n                        <strong>\ud83c\udfaf Target Objective for <span class=\"student-name-text\" style=\"color: #0f172a; text-decoration: underline;\">Student</span>:</strong><br>\n                        Multi-region BCDR across Primary (<code id=\"lab-primary-loc\">Loading...</code>) and Secondary (<code id=\"lab-secondary-loc\">Loading...</code>) regions.\n                    </div>\n\n                    <!-- Exercise 1 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; margin-bottom: 8px;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \ud83e\uddea Exercise 1: Active-Passive DR\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Verify mode is <code>\u26a1 Active-Passive</code>.</li>\n                            <li>Primary is <strong>\ud83d\udfe2 ACTIVE (R/W)</strong>, Secondary is <strong>\ud83d\udfe1 PASSIVE (RO)</strong>.</li>\n                            <li>Click <code>\u26a1 Activate DR Failover</code> on Secondary to promote.</li>\n                            <li>Verify role switch & test writes.</li>\n                        </ol>\n                    </div>\n\n                    <!-- Exercise 2 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; margin-bottom: 8px;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \ud83c\udf10 Exercise 2: Active-Active Routing\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Click <code>\ud83d\udfe2 Active-Active</code> mode.</li>\n                            <li>Observe both regions enabled for R/W.</li>\n                            <li>Insert records from both regions.</li>\n                            <li>Verify peer-to-peer data sync.</li>\n                        </ol>\n                    </div>\n\n                    <!-- Exercise 3 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; margin-bottom: 8px;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \u23f1\ufe0f Exercise 3: WAN Latency Demo\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Click <code>\ud83d\udce6 Insert Batch (>1000)</code>.</li>\n                            <li>Local reflection is instant (&lt;50ms).</li>\n                            <li>Observe ~5s WAN replication delay before arrival on peer.</li>\n                            <li>Compare IST timestamps.</li>\n                        </ol>\n                    </div>\n\n                    <!-- Exercise 4 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \ud83d\udcca Exercise 4: Matrix & Log Reset\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Review socket metrics in Latency Matrix.</li>\n                            <li>Click <code>\ud83d\uddd1\ufe0f Reset / Clear All Records</code> to clear logs.</li>\n                        </ol>\n                    </div>\n                </div> <!-- End rhs-sidebar -->\n            </div> <!-- End layout-wrapper -->\n        </div> <!-- End card -->\n\n        <div class=\"footer\">\n            \u00a9 2026 <strong>NTMS Cloud Solutions</strong> \u2014 <a href=\"https://ntmscloud.in\" target=\"_blank\" rel=\"noopener\">ntmscloud.in</a> | Enterprise Azure BCDR Architecture\n        </div>\n    </div>\n\n    <script>\n        let lastRecordsJson = '';\n\n        function toggleRhsLabGuide() {\n            const wrapper = document.getElementById('main-layout-wrapper');\n            const sidebar = document.getElementById('rhs-lab-sidebar');\n            const btn = document.getElementById('toggle-rhs-btn');\n            \n            if (sidebar.style.display === 'none') {\n                sidebar.style.display = 'block';\n                wrapper.className = 'layout-wrapper with-sidebar';\n                if (btn) {\n                    btn.innerHTML = '\ud83d\udcd6 Hide Lab Instructions (RHS)';\n                    btn.style.background = '#e0f2fe';\n                    btn.style.color = '#0369a1';\n                    btn.style.borderColor = '#7dd3fc';\n                }\n            } else {\n                sidebar.style.display = 'none';\n                wrapper.className = 'layout-wrapper';\n                if (btn) {\n                    btn.innerHTML = '\ud83d\udcd6 Show Lab Instructions (RHS)';\n                    btn.style.background = '#fef3c7';\n                    btn.style.color = '#92400e';\n                    btn.style.borderColor = '#fde68a';\n                }\n            }\n        }\n\n        function switchBcdrMode(mode) {\n            fetch('/api/bcdr-mode', {\n                method: 'POST',\n                headers: { 'Content-Type': 'application/json' },\n                body: JSON.stringify({ bcdrMode: mode })\n            })\n            .then(res => res.json())\n            .then(data => {\n                fetchBcdrStatus();\n            });\n        }\n\n        function fetchBcdrStatus() {\n            fetch('/api/bcdr-status')\n                .then(res => res.json())\n                .then(bcdr => {\n                    document.getElementById('bcdr-mode-tag').innerText = bcdr.bcdrMode;\n                    const stName = bcdr.studentName || 'NTMS Student';\n                    document.getElementById('student-name-display').innerText = stName;\n                    document.querySelectorAll('.student-name-text').forEach(el => el.innerText = stName);\n\n                    const btnAp = document.getElementById('mode-btn-ap');\n                    const btnAa = document.getElementById('mode-btn-aa');\n                    if (btnAp && btnAa) {\n                        if (bcdr.bcdrMode === 'Active-Active') {\n                            btnAa.style.background = '#16a34a';\n                            btnAa.style.color = '#ffffff';\n                            btnAa.style.borderColor = '#16a34a';\n                            btnAp.style.background = '#ffffff';\n                            btnAp.style.color = '#475569';\n                            btnAp.style.borderColor = '#cbd5e1';\n                        } else {\n                            btnAp.style.background = '#0284c7';\n                            btnAp.style.color = '#ffffff';\n                            btnAp.style.borderColor = '#0284c7';\n                            btnAa.style.background = '#ffffff';\n                            btnAa.style.color = '#475569';\n                            btnAa.style.borderColor = '#cbd5e1';\n                        }\n                    }\n\n                    const isPrimary = true;\n                    const regionName = isPrimary ? bcdr.primaryLocation : bcdr.secondaryLocation;\n                    document.getElementById('current-region-name').innerText = (isPrimary ? 'Primary Region: ' : 'Secondary Region: ') + regionName;\n                    document.getElementById('lab-primary-loc').innerText = bcdr.primaryLocation;\n                    document.getElementById('lab-secondary-loc').innerText = bcdr.secondaryLocation;\n                    document.getElementById('flow-region-name').innerText = regionName;\n                    document.getElementById('nav-region-badge').innerText = (isPrimary ? 'PRIMARY REGION (' : 'SECONDARY REGION (') + regionName + ')';\n\n                    const roleBox = document.getElementById('role-status-box');\n                    const badge = document.getElementById('current-role-badge');\n                    const actionBtn = document.getElementById('role-action-btn');\n                    const input = document.getElementById('sync-data-input');\n                    const submitBtn = document.getElementById('submit-btn');\n                    const batchBtn = document.getElementById('batch-btn');\n\n                    if (bcdr.bcdrMode === 'Active-Active') {\n                        roleBox.className = 'role-box active-rw';\n                        badge.innerText = '\ud83d\udfe2 ACTIVE (ACTIVE-ACTIVE R/W)';\n                        document.getElementById('failover-control-area').style.display = 'none';\n                        input.disabled = false;\n                        submitBtn.disabled = false;\n                        batchBtn.disabled = false;\n                        input.placeholder = 'Enter test record (Active-Active R/W enabled)...';\n                    } else {\n                        document.getElementById('failover-control-area').style.display = 'block';\n                        if (bcdr.isCurrentActive) {\n                            roleBox.className = 'role-box active-rw';\n                            badge.innerText = '\ud83d\udfe2 ACTIVE (PRIMARY R/W ENABLED)';\n                            actionBtn.className = 'role-btn btn-failover';\n                            actionBtn.innerText = '\u26a1 Demote to Standby \u2014 Failover to ' + (isPrimary ? bcdr.secondaryLocation : bcdr.primaryLocation);\n                            input.disabled = false;\n                            submitBtn.disabled = false;\n                            batchBtn.disabled = false;\n                            input.placeholder = 'Enter test record (R/W Enabled)...';\n                        } else {\n                            roleBox.className = 'role-box passive-ro';\n                            badge.innerText = '\ud83d\udfe1 PASSIVE (STANDBY READ ONLY)';\n                            actionBtn.className = 'role-btn btn-failback';\n                            actionBtn.innerText = '\u26a1 Activate DR Failover \u2014 Promote ' + regionName + ' to Active (R/W)';\n                            input.disabled = true;\n                            submitBtn.disabled = true;\n                            batchBtn.disabled = true;\n                            input.placeholder = 'READ-ONLY MODE: Click \"Activate DR Failover\" above to enable R/W...';\n                        }\n                    }\n                }).catch(() => {});\n        }\n\n        function triggerRoleSwitch() {\n            fetch('/api/role-switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) })\n                .then(res => res.json())\n                .then(data => {\n                    fetchBcdrStatus();\n                    testApp();\n                });\n        }\n\n        function testApp() {\n            fetch('/api')\n                .then(async response => {\n                    const contentType = response.headers.get('content-type');\n                    if (contentType && contentType.includes('application/json')) {\n                        return response.json();\n                    } else {\n                        return { status: 'ALL_APP_VMS_DOWN', message: 'All App Tier VMs Offline (HTTP ' + response.status + ')' };\n                    }\n                })\n                .then(data => {\n                    const appBox = document.getElementById('app-box');\n                    const appBadge = document.getElementById('app-badge');\n                    const dbBox = document.getElementById('db-box');\n                    const dbBadge = document.getElementById('db-badge');\n                    const banner = document.getElementById('summary-banner');\n\n                    if (data.status === 'ALL_APP_VMS_DOWN') {\n                        document.getElementById('app-host').innerText = 'None';\n                        document.getElementById('app-ip').innerText = 'App VMs Unreachable';\n                        appBox.className = 'vm-box offline';\n                        appBadge.className = 'badge badge-error';\n                        appBadge.innerText = 'LOCAL APP VMs DOWN';\n\n                        document.getElementById('db-host').innerText = 'Unknown';\n                        document.getElementById('db-ip').innerText = 'App Tier Down';\n                        dbBox.className = 'vm-box offline';\n                        dbBadge.className = 'badge badge-error';\n                        dbBadge.innerText = 'UNREACHABLE';\n\n                        banner.className = 'status-banner banner-error';\n                        banner.innerHTML = '\ud83d\udd34 REGIONAL FAILURE: Web active, but local App VMs are down!';\n                        return;\n                    }\n\n                    const appVm = data.appVm || 'appvm-1';\n                    const appIp = data.appIp || '10.1.2.4';\n                    const dbVm = data.dbVm || 'dbvm-1';\n                    const dbIp = data.dbIp || '10.1.3.5';\n\n                    document.getElementById('app-host').innerText = appVm;\n                    document.getElementById('app-ip').innerText = appIp;\n                    document.getElementById('db-host').innerText = dbVm;\n                    document.getElementById('db-ip').innerText = dbIp;\n\n                    if (appVm.includes('-2') || data.failoverActive) {\n                        appBox.className = 'vm-box failover';\n                        appBadge.className = 'badge badge-warning';\n                        appBadge.innerText = 'FAILOVER (' + appVm + ')';\n                    } else {\n                        appBox.className = 'vm-box online';\n                        appBadge.className = 'badge badge-success';\n                        appBadge.innerText = 'PRIMARY (' + appVm + ')';\n                    }\n\n                    if (data.status === 'SUCCESS' && dbVm !== 'None') {\n                        if (data.failoverActive || dbVm.includes('-2')) {\n                            dbBox.className = 'vm-box failover';\n                            dbBadge.className = 'badge badge-warning';\n                            dbBadge.innerText = 'FAILOVER (' + dbVm + ')';\n                            banner.className = 'status-banner banner-failover';\n                            banner.innerHTML = '\u26a1 AUTOMATIC FAILOVER ACTIVE: Web \u2794 ' + appVm + ' (' + appIp + ') \u2794 ' + dbVm + ' (' + dbIp + ')';\n                        } else {\n                            dbBox.className = 'vm-box online';\n                            dbBadge.className = 'badge badge-success';\n                            dbBadge.innerText = 'PRIMARY (' + appVm + ')';\n                            banner.className = 'status-banner banner-success';\n                            banner.innerHTML = '\u2705 HEALTHY: Web \u2794 ' + appVm + ' \u2794 ' + dbVm + ' All Systems Normal!';\n                        }\n                    } else {\n                        dbBox.className = 'vm-box offline';\n                        dbBadge.className = 'badge badge-error';\n                        dbBadge.innerText = 'DB OFFLINE';\n                        banner.className = 'status-banner banner-error';\n                        banner.innerHTML = '\ud83d\udd34 CRITICAL: Web \u2794 ' + appVm + ' Active, but DB Tier is Unreachable!';\n                    }\n                })\n                .catch(err => {\n                    document.getElementById('summary-banner').innerHTML = '<div class=\"status-banner banner-error\">\ud83d\udd34 Network Error: ' + err + '</div>';\n                });\n        }\n\n        function resetRecords() {\n            if (!confirm('Are you sure you want to clear all database records across BOTH Primary and Secondary regions?')) return;\n            const msg = document.getElementById('sync-msg');\n            msg.style.color = '#dc2626';\n            msg.innerText = '\ud83d\uddd1\ufe0f Clearing database records across all regions...';\n            fetch('/api/records/reset', { method: 'POST' })\n                .then(res => res.json())\n                .then(data => {\n                    msg.style.color = '#16a34a';\n                    msg.innerText = '\u2705 All database records cleared across Primary and Secondary regions!';\n                    lastRecordsJson = '';\n                    fetchRecords();\n                })\n                .catch(err => {\n                    msg.style.color = '#dc2626';\n                    msg.innerText = '\ud83d\udd34 Error clearing records: ' + err;\n                });\n        }\n\n        function fetchRecords() {\n            fetch('/api/records')\n                .then(res => res.json())\n                .then(records => {\n                    if (Array.isArray(records)) {\n                        const validRecords = records.filter(r => typeof r === 'object' && r !== null && r.origin);\n                        const jsonStr = JSON.stringify(validRecords);\n                        if (jsonStr !== lastRecordsJson) {\n                            lastRecordsJson = jsonStr;\n                            let html = '';\n                            validRecords.forEach(r => {\n                                const recCount = r.count || 1;\n                                const isBatch = (recCount >= 1000);\n                                const originStr = (r.origin || '').toLowerCase();\n                                const isLocal = originStr.includes('p-') || originStr.includes('centralindia');\n                                const badgeClass = isBatch ? 'badge-purple' : (isLocal ? 'badge-success' : 'badge-warning');\n                                const statusText = isLocal ? '\ud83d\udfe2 Synchronous Lossless' : '\ud83d\udd35 WAN Replicated (~5s)';\n                                \n                                html += `<tr>\n                                    <td><strong><code>${r.id || 'NTMS-0000'}</code></strong></td>\n                                    <td><span style=\"font-size: 12px; color: #64748b;\">${r.timestamp || ''}</span></td>\n                                    <td><strong>${r.origin || 'Unknown Origin'}</strong></td>\n                                    <td><span style=\"font-weight: bold; color: ${isBatch ? '#7c3aed' : '#0f172a'}\">${recCount.toLocaleString()} Record${recCount > 1 ? 's' : ''}</span></td>\n                                    <td><code>${r.item || 'Item'}</code></td>\n                                    <td><span class=\"badge ${badgeClass}\">${statusText}</span></td>\n                                </tr>`;\n                            });\n                            document.getElementById('records-table-body').innerHTML = html || '<tr><td colspan=\"6\" style=\"text-align: center; color: #64748b;\">No database records logged yet.</td></tr>';\n                        }\n                    }\n                }).catch(err => console.error('fetchRecords error:', err));\n        }\n\n        function fetchLatencyMatrix() {\n            fetch('/api/latency')\n                .then(res => res.json())\n                .then(metrics => {\n                    if (Array.isArray(metrics)) {\n                        let html = '';\n                        metrics.forEach(m => {\n                            const isLocal = m.routeType.includes('Local');\n                            const isIntra = m.routeType.includes('Intra');\n                            const badgeClass = m.online ? (isLocal ? 'badge-success' : (isIntra ? 'badge-success' : 'badge-warning')) : 'badge-error';\n                            const statusText = m.online ? 'ONLINE' : 'OFFLINE';\n                            const pingColor = isLocal ? 'ping-green' : (isIntra ? 'ping-green' : 'ping-blue');\n                            const syncColor = isIntra ? 'ping-green' : 'ping-purple';\n                            \n                            html += `<tr>\n                                <td><strong><code>${m.name}</code></strong></td>\n                                <td>${m.region}</td>\n                                <td><code>${m.ip}</code> (${m.publicIp})</td>\n                                <td><span style=\"font-size: 12px; color: #475569;\">${m.routeType}</span></td>\n                                <td><span class=\"${pingColor}\">${m.latencyMs}</span></td>\n                                <td><span class=\"${syncColor}\">${m.recordSyncTime}</span></td>\n                            </tr>`;\n                        });\n                        document.getElementById('latency-matrix-body').innerHTML = html;\n                    }\n                }).catch(() => {});\n        }\n\n        function sendSyncData(count) {\n            const inputVal = document.getElementById('sync-data-input').value;\n            const recName = inputVal || (count >= 1000 ? 'Enterprise Batch Sync (1,250 Records)' : 'Standard Transaction Item');\n            const msg = document.getElementById('sync-msg');\n\n            msg.style.color = '#0284c7';\n            msg.innerText = count >= 1000 ? '\u23f3 Verifying DB reachability & submitting >1000 records batch...' : '\u23f3 Verifying DB reachability & submitting record...';\n\n            fetch('/api/sync', {\n                method: 'POST',\n                headers: { 'Content-Type': 'application/json' },\n                body: JSON.stringify({ record: recName, count: count })\n            })\n            .then(async res => {\n                const data = await res.json();\n                if (res.status === 403 || res.status === 503 || !res.ok || data.status !== 'REPLICATED') {\n                    msg.style.color = '#dc2626';\n                    msg.innerText = '\ud83d\udd34 ' + (data.message || 'Transaction Rejected: Database/App Tier is Offline or Unreachable!');\n                } else {\n                    msg.style.color = '#16a34a';\n                    msg.innerText = count >= 1000 ? '\u2705 Batch inserted! Reflected locally (<50ms). WAN Cross-Region Sync arrives in ~5 seconds!' : '\u2705 Record submitted & replicated globally!';\n                    document.getElementById('sync-data-input').value = '';\n                    fetchRecords();\n                    setTimeout(fetchRecords, 1000);\n                    setTimeout(fetchRecords, 3000);\n                    setTimeout(fetchRecords, 5500);\n                }\n            })\n            .catch(err => {\n                msg.style.color = '#dc2626';\n                msg.innerText = '\ud83d\udd34 Transaction Rejected: ' + err;\n            });\n        }\n\n        window.onload = function() {\n            fetchBcdrStatus();\n            testApp();\n            fetchRecords();\n            fetchLatencyMatrix();\n            setInterval(fetchBcdrStatus, 2000);\n            setInterval(fetchRecords, 1500);\n            setInterval(fetchLatencyMatrix, 5000);\n        };\n    </script>\n</body>\n</html>\n\nEOF\n\nsystemctl enable nginx\nsystemctl restart nginx\n\n# Automatic Let's Encrypt Certificate Retrieval for Azure FQDN\nMY_FQDN=$(curl -s -H \"Metadata:true\" \"http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01\" | jq -r 'if type==\"array\" then .[0].dnsSettings.fqdn else .dnsSettings.fqdn end // empty')\n\nif [ -n \"$MY_FQDN\" ]; then\n    certbot --nginx --non-interactive --agree-tos --register-unsafely-without-email -d \"$MY_FQDN\" || true\nfi\n",
+    "webCustomDataS": "#!/bin/bash\nexec > /var/log/custom-data.log 2>&1\nwhile fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do sleep 5; done\nDEBIAN_FRONTEND=noninteractive apt-get update -y\nDEBIAN_FRONTEND=noninteractive apt-get install -y nginx nodejs npm certbot python3-certbot-nginx openssl jq\n\n\nmkdir -p /etc/ssl/bcdr\nopenssl req -x509 -nodes -days 365 -newkey rsa:2048 \\\n  -keyout /etc/ssl/bcdr/bcdr.key \\\n  -out /etc/ssl/bcdr/bcdr.crt \\\n  -subj \"/CN=bcdr-web-vm/O=NTMS Cloud Solutions\"\n\ncat << 'EOF' > /etc/nginx/sites-available/default\nupstream app_servers {\n    server 10.2.2.4:4000 max_fails=1 fail_timeout=2s;\n    server 10.2.2.5:4000 max_fails=1 fail_timeout=2s;\n}\n\nserver {\n    listen 80 default_server;\n    listen [::]:80 default_server;\n    listen 443 ssl default_server;\n    listen [::]:443 ssl default_server;\n\n    ssl_certificate /etc/ssl/bcdr/bcdr.crt;\n    ssl_certificate_key /etc/ssl/bcdr/bcdr.key;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n    root /var/www/html;\n    index index.html;\n\n    server_name _;\n\n    location / {\n        try_files $uri $uri/ =404;\n    }\n\n    location /api {\n        proxy_pass http://app_servers;\n        proxy_next_upstream error timeout http_500 http_502 http_503;\n        proxy_connect_timeout 2s;\n        error_page 502 503 504 = @app_down;\n    }\n\n    location @app_down {\n        default_type application/json;\n        return 502 '{\"status\":\"ALL_APP_VMS_DOWN\",\"appVm\":\"None\",\"appIp\":\"10.2.2.4 & 10.2.2.5\",\"dbVm\":\"Unknown\",\"dbIp\":\"Unknown\",\"message\":\"All App Tier VMs in region are offline\"}';\n    }\n}\nEOF\n\ncat << 'EOF' > /var/www/html/index.html\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <title>NTMS Cloud \u2014 BCDR Multi-Region 3-Tier Tracer</title>\n    <style>\n        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 0; padding: 0; background-color: #f4f7f6; color: #333; }\n        .navbar { background: linear-gradient(135deg, #2b5876 0%, #4e4376 100%); color: white; padding: 14px 28px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 10px rgba(0,0,0,0.15); }\n        .nav-brand { font-size: 20px; font-weight: bold; letter-spacing: 0.5px; display: flex; align-items: center; gap: 10px; }\n        .region-badge { background: rgba(255,255,255,0.25); padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: bold; text-transform: uppercase; }\n        .nav-link { color: #ffffff; text-decoration: none; font-size: 14px; font-weight: bold; padding: 7px 16px; border: 1.5px solid rgba(255,255,255,0.7); border-radius: 20px; transition: all 0.2s ease; background: rgba(255,255,255,0.1); }\n        .nav-link:hover { background: white; color: #004b87; }\n        \n        .container { padding: 25px 15px; }\n        .card { background: white; padding: 25px 30px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); max-width: 1400px; width: 95%; margin: 0 auto; border-top: 5px solid #0078d4; box-sizing: border-box; }\n        \n        h2 { color: #004b87; margin-top: 0; text-align: left; font-size: 22px; margin-bottom: 4px; }\n        .subtitle { text-align: left; color: #666; margin-bottom: 20px; font-size: 13px; }\n        \n        .bcdr-control-panel { background-color: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 10px; padding: 16px; box-sizing: border-box; }\n        .bcdr-header { display: flex; justify-content: space-between; align-items: center; font-weight: bold; font-size: 14px; color: #0f172a; margin-bottom: 10px; }\n        .mode-tag { background: #0284c7; color: white; padding: 3px 8px; border-radius: 12px; font-size: 11px; text-transform: uppercase; font-weight: bold; }\n        \n        .role-box { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 10px; font-weight: bold; }\n        .role-box.active-rw { background-color: #dcfce7; border: 1px solid #86efac; color: #166534; }\n        .role-box.passive-ro { background-color: #fef3c7; border: 1px solid #fde68a; color: #92400e; }\n        \n        .role-btn { width: 100%; margin-top: 5px; padding: 10px; font-size: 13px; font-weight: bold; border-radius: 6px; border: none; cursor: pointer; color: white; transition: all 0.2s; }\n        .btn-failover { background: linear-gradient(135deg, #d97706 0%, #b45309 100%); }\n        .btn-failback { background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%); }\n        .role-btn:hover { opacity: 0.9; transform: translateY(-1px); }\n\n        .flow-container { display: flex; flex-direction: column; gap: 10px; box-sizing: border-box; }\n        .vm-box { padding: 12px 14px; border-radius: 8px; font-size: 13px; border: 1px solid #e0e0e0; background-color: #fafafa; transition: background-color 0.3s, border-color 0.3s; }\n        .vm-box.online { background-color: #f0fdf4; border-color: #bbf7d0; }\n        .vm-box.failover { background-color: #fffbe6; border-color: #ffe58f; }\n        .vm-box.offline { background-color: #fef2f2; border-color: #fecaca; }\n        \n        .badge { padding: 3px 6px; border-radius: 4px; font-size: 10px; font-weight: bold; text-transform: uppercase; margin-right: 8px; }\n        .badge-success { background-color: #16a34a; color: white; }\n        .badge-warning { background-color: #d97706; color: white; }\n        .badge-error { background-color: #dc2626; color: white; }\n        .badge-purple { background-color: #7c3aed; color: white; }\n        \n        .arrow { text-align: center; font-size: 15px; color: #0078d4; font-weight: bold; margin: -2px 0; }\n        \n        button.tracer-btn { background: linear-gradient(135deg, #2b5876 0%, #4e4376 100%); color: white; border: none; padding: 12px; border-radius: 8px; cursor: pointer; font-size: 15px; font-weight: bold; width: 100%; margin-top: 15px; box-shadow: 0 3px 10px rgba(0,120,212,0.2); transition: transform 0.2s ease; }\n        button.tracer-btn:hover { transform: translateY(-1px); }\n        \n        .status-banner { margin-top: 15px; padding: 12px; border-radius: 6px; font-weight: bold; text-align: center; font-size: 14px; }\n        .banner-success { background-color: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }\n        .banner-failover { background-color: #fef3c7; color: #92400e; border: 1px solid #fde68a; }\n        .banner-error { background-color: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }\n        \n        .latency-section { margin-top: 25px; }\n        .table-responsive { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: 10px; border: 1px solid #e2e8f0; border-radius: 8px; }\n        .custom-table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; background: white; }\n        .custom-table th { background-color: #f1f5f9; padding: 10px 12px; border-bottom: 2px solid #cbd5e1; color: #334155; font-weight: bold; white-space: nowrap; }\n        .custom-table td { padding: 10px 12px; border-bottom: 1px solid #e2e8f0; color: #1e293b; white-space: nowrap; }\n        .custom-table tr:nth-child(even) { background-color: #f8fafc; }\n        .ping-green { color: #16a34a; font-weight: bold; }\n        .ping-blue { color: #0284c7; font-weight: bold; }\n        .ping-purple { color: #7c3aed; font-weight: bold; }\n        \n        .data-sync-panel { margin-top: 25px; padding: 18px; background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }\n        .sync-title { font-weight: bold; color: #1e293b; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }\n        .sync-input-group { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; }\n        .sync-input { flex: 1; min-width: 200px; padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }\n        .sync-btn { width: auto; margin-top: 0; padding: 9px 14px; font-size: 13px; cursor: pointer; border-radius: 6px; font-weight: bold; border: none; color: white; }\n        .btn-standard { background: #0078d4; }\n        .btn-batch { background: #7c3aed; }\n        \n        .layout-wrapper { display: grid; grid-template-columns: 1fr; gap: 25px; transition: all 0.3s ease; width: 100%; }\n        .layout-wrapper.with-sidebar { grid-template-columns: 1fr 340px; }\n        @media (max-width: 1024px) { .layout-wrapper.with-sidebar { grid-template-columns: 1fr; } }\n        \n        .rhs-sidebar { background: #ffffff; border: 1.5px solid #bae6fd; border-radius: 10px; padding: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.04); height: fit-content; box-sizing: border-box; }\n        \n        .footer { text-align: center; margin-top: 30px; font-size: 13px; color: #777; }\n        .footer a { color: #0078d4; text-decoration: none; font-weight: bold; }\n    </style>\n</head>\n<body>\n    <div class=\"navbar\">\n        <div class=\"nav-brand\">\n            \u2601\ufe0f NTMS Cloud BCDR Platform\n            <span class=\"region-badge\" id=\"nav-region-badge\">SECONDARY / DR REGION (1 Web, 1 App, 1 DB VM)</span>\n        </div>\n        <div style=\"font-size: 14px; font-weight: bold; color: #fbbf24; background: rgba(15, 23, 42, 0.7); padding: 5px 18px; border-radius: 20px; border: 1px solid #f59e0b; display: flex; align-items: center; gap: 8px;\">\n            \ud83c\udf93 Student Lab Workspace: <span id=\"student-name-display\" style=\"color: #ffffff;\">Loading...</span>\n        </div>\n        <a href=\"https://ntmscloud.in\" target=\"_blank\" rel=\"noopener\" class=\"nav-link\">\ud83c\udf10 ntmscloud.in \u2197</a>\n    </div>\n\n    <div class=\"container\">\n        <div class=\"card\">\n            <!-- Header Bar with Title and RHS Toggle Button -->\n            <div style=\"display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 15px; margin-bottom: 20px; border-bottom: 2px solid #f1f5f9; padding-bottom: 15px;\">\n                <div>\n                    <h2>\u26a1 NTMS Cloud \u2014 Multi-Region BCDR Control & Tracer</h2>\n                    <div class=\"subtitle\" style=\"margin-bottom: 0;\">Active-Passive DR Failover & Active-Active Replication Engine</div>\n                </div>\n                <button onclick=\"toggleRhsLabGuide()\" id=\"toggle-rhs-btn\" style=\"background: #e0f2fe; color: #0369a1; border: 1.5px solid #7dd3fc; padding: 8px 16px; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s;\">\n                    \ud83d\udcd6 Hide Lab Instructions (RHS)\n                </button>\n            </div>\n\n            <!-- Main Layout Wrapper (LHS Content + RHS Sidebar) -->\n            <div class=\"layout-wrapper with-sidebar\" id=\"main-layout-wrapper\">\n                \n                <!-- LHS Main Content -->\n                <div class=\"lhs-content\" style=\"min-width: 0;\">\n                    \n                    <!-- BCDR Control Panel & 3-Tier Architecture Flow Grid -->\n                    <div style=\"display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 15px; margin-bottom: 20px;\">\n                        \n                        <!-- BCDR Control Panel -->\n                        <div class=\"bcdr-control-panel\">\n                            <div class=\"bcdr-header\">\n                                <span>\u2699\ufe0f BCDR Mode & Role Status</span>\n                                <span class=\"mode-tag\" id=\"bcdr-mode-tag\">Active-Passive</span>\n                            </div>\n\n                            <div style=\"margin: 10px 0; padding: 8px 10px; background: #ffffff; border-radius: 6px; border: 1px solid #e2e8f0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;\">\n                                <div style=\"font-weight: bold; color: #334155; font-size: 12px;\">Mode:</div>\n                                <div style=\"display: flex; gap: 6px;\">\n                                    <button onclick=\"switchBcdrMode('Active-Passive')\" id=\"mode-btn-ap\" style=\"padding: 5px 10px; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 11px; border: 1px solid #cbd5e1; transition: all 0.2s;\">\n                                        \u26a1 Active-Passive\n                                    </button>\n                                    <button onclick=\"switchBcdrMode('Active-Active')\" id=\"mode-btn-aa\" style=\"padding: 5px 10px; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 11px; border: 1px solid #cbd5e1; transition: all 0.2s;\">\n                                        \ud83d\udfe2 Active-Active\n                                    </button>\n                                </div>\n                            </div>\n                            \n                            <div class=\"role-box active-rw\" id=\"role-status-box\">\n                                <div><span id=\"current-region-name\">Loading...</span></div>\n                                <div id=\"current-role-badge\">\ud83d\udfe2 ACTIVE</div>\n                            </div>\n\n                            <div id=\"failover-control-area\">\n                                <button onclick=\"triggerRoleSwitch()\" class=\"role-btn btn-failover\" id=\"role-action-btn\">\n                                    \u26a1 Activate DR Failover \u2014 Promote Region\n                                </button>\n                            </div>\n                        </div>\n\n                        <!-- 3-Tier Architecture Flow -->\n                        <div class=\"flow-container\" style=\"background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 10px; padding: 14px;\">\n                            <div style=\"font-weight: bold; color: #0f172a; font-size: 13px; margin-bottom: 6px;\">\n                                \ud83c\udfd7\ufe0f 3-Tier Architecture Path Probe:\n                            </div>\n                            <div class=\"vm-box online\">\n                                <span class=\"badge badge-success\">ONLINE</span>\n                                <strong>Web Tier:</strong> <code>webvm-s-1</code> (<span id=\"flow-region-name\">Loading...</span>)\n                                <div style=\"font-size: 11px; color: #4b5563; margin-top: 2px;\">\u21b3 Traffic Manager Probe (Port 80)</div>\n                            </div>\n\n                            <div class=\"arrow\">\u2193 [Port 4000] \u2193</div>\n\n                            <div class=\"vm-box\" id=\"app-box\">\n                                <span class=\"badge\" id=\"app-badge\">TRACING...</span>\n                                <strong>App Tier Active:</strong> <code id=\"app-host\">appvm-1</code> (<code id=\"app-ip\">10.1.2.4</code>)\n                            </div>\n\n                            <div class=\"arrow\">\u2193 [Port 5432] \u2193</div>\n\n                            <div class=\"vm-box\" id=\"db-box\">\n                                <span class=\"badge\" id=\"db-badge\">TRACING...</span>\n                                <strong>DB Tier Active:</strong> <code id=\"db-host\">dbvm-1</code> (<code id=\"db-ip\">10.1.3.5</code>)\n                            </div>\n                        </div>\n                    </div>\n\n                    <!-- Health Tracer Button & Status Banner -->\n                    <button onclick=\"testApp()\" class=\"tracer-btn\">\u26a1 Run Regional Health & Failover Tracer</button>\n                    <div id=\"summary-banner\" class=\"status-banner banner-success\">\u2705 Click button above to trace 3-tier health</div>\n\n                    <!-- Active-Active Cross Region Replication & Structured Record Table -->\n                    <div class=\"data-sync-panel\">\n                        <div class=\"sync-title\">\n                            <span>\ud83d\udd04 Multi-Region Data Replication & Transactions</span>\n                            <span style=\"font-size: 11px; color: #0284c7; background: #e0f2fe; padding: 2px 8px; border-radius: 4px;\" id=\"replication-tag\">Region 1 \u21c4 Region 2 Peer Sync</span>\n                        </div>\n                        <div style=\"font-size: 12px; color: #64748b;\" id=\"sync-instructions\">Test real-time replication (>1000 records demo ~5s WAN delay):</div>\n                        \n                        <div class=\"sync-input-group\">\n                            <input type=\"text\" id=\"sync-data-input\" class=\"sync-input\" placeholder=\"Enter transaction item (e.g. Order #5002)...\">\n                            <button onclick=\"sendSyncData(1)\" class=\"sync-btn btn-standard\" id=\"submit-btn\">\u2795 Insert Single Record</button>\n                            <button onclick=\"sendSyncData(1250)\" class=\"sync-btn btn-batch\" id=\"batch-btn\">\ud83d\udce6 Insert Batch (>1000)</button>\n                        </div>\n                        <div id=\"sync-msg\" style=\"margin-top: 8px; font-size: 12px; font-weight: bold;\"></div>\n\n                        <!-- Structured Colorful Data Records Table -->\n                        <div style=\"margin-top: 15px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;\">\n                            <div style=\"font-weight: bold; color: #0f172a; font-size: 13px;\">\n                                \ud83d\udccb Replicated Database Records Log:\n                            </div>\n                            <button onclick=\"resetRecords()\" id=\"reset-records-btn\" style=\"background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; padding: 4px 10px; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 11px;\">\n                                \ud83d\uddd1\ufe0f Reset / Clear All Records\n                            </button>\n                        </div>\n                        \n                        <div class=\"table-responsive\">\n                            <table class=\"custom-table\">\n                                <thead>\n                                    <tr>\n                                        <th>Tx ID</th>\n                                        <th>Timestamp (IST)</th>\n                                        <th>Origin Region & VM</th>\n                                        <th>Record Volume</th>\n                                        <th>Transaction Item</th>\n                                        <th>Replication Status</th>\n                                    </tr>\n                                </thead>\n                                <tbody id=\"records-table-body\">\n                                    <tr><td colspan=\"6\" style=\"text-align: center; color: #64748b;\">Loading database records...</td></tr>\n                                </tbody>\n                            </table>\n                        </div>\n                    </div>\n\n                    <!-- Real Server-Side Latency & Record Sync Matrix -->\n                    <div class=\"latency-section\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 14px;\">\n                            \ud83d\udcca Server-Side Latency & Record Sync Matrix:\n                        </div>\n                        <div style=\"font-size: 12px; color: #64748b; margin-top: 2px;\">Real TCP socket probe metrics across Web VMs (Port 80):</div>\n                        <div class=\"table-responsive\">\n                            <table class=\"custom-table\">\n                                <thead>\n                                    <tr>\n                                        <th>Web VM Name</th>\n                                        <th>Region</th>\n                                        <th>Internal IP (Public IP)</th>\n                                        <th>Network Route Type</th>\n                                        <th>Socket Latency</th>\n                                        <th>Record Sync Delay</th>\n                                    </tr>\n                                </thead>\n                                <tbody id=\"latency-matrix-body\">\n                                    <tr><td colspan=\"6\" style=\"text-align: center; color: #64748b;\">Probing Web VMs...</td></tr>\n                                </tbody>\n                            </table>\n                        </div>\n                    </div>\n                </div> <!-- End lhs-content -->\n\n                <!-- RHS Student Lab Instructions Sidebar -->\n                <div class=\"rhs-sidebar\" id=\"rhs-lab-sidebar\">\n                    <div style=\"font-weight: bold; color: #0369a1; font-size: 14px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; border-bottom: 2px solid #e0f2fe; padding-bottom: 6px;\">\n                        <span>\ud83d\udcda Student Lab Guide</span>\n                        <button onclick=\"toggleRhsLabGuide()\" style=\"background: transparent; border: none; font-size: 14px; cursor: pointer; color: #64748b; font-weight: bold;\" title=\"Hide Sidebar\">\u2715</button>\n                    </div>\n\n                    <div style=\"margin-bottom: 10px; font-size: 12px; color: #334155; line-height: 1.4; background: #f0f9ff; padding: 8px 10px; border-radius: 6px; border: 1px solid #bae6fd;\">\n                        <strong>\ud83c\udfaf Target Objective for <span class=\"student-name-text\" style=\"color: #0f172a; text-decoration: underline;\">Student</span>:</strong><br>\n                        Multi-region BCDR across Primary (<code id=\"lab-primary-loc\">Loading...</code>) and Secondary (<code id=\"lab-secondary-loc\">Loading...</code>) regions.\n                    </div>\n\n                    <!-- Exercise 1 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; margin-bottom: 8px;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \ud83e\uddea Exercise 1: Active-Passive DR\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Verify mode is <code>\u26a1 Active-Passive</code>.</li>\n                            <li>Primary is <strong>\ud83d\udfe2 ACTIVE (R/W)</strong>, Secondary is <strong>\ud83d\udfe1 PASSIVE (RO)</strong>.</li>\n                            <li>Click <code>\u26a1 Activate DR Failover</code> on Secondary to promote.</li>\n                            <li>Verify role switch & test writes.</li>\n                        </ol>\n                    </div>\n\n                    <!-- Exercise 2 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; margin-bottom: 8px;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \ud83c\udf10 Exercise 2: Active-Active Routing\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Click <code>\ud83d\udfe2 Active-Active</code> mode.</li>\n                            <li>Observe both regions enabled for R/W.</li>\n                            <li>Insert records from both regions.</li>\n                            <li>Verify peer-to-peer data sync.</li>\n                        </ol>\n                    </div>\n\n                    <!-- Exercise 3 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; margin-bottom: 8px;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \u23f1\ufe0f Exercise 3: WAN Latency Demo\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Click <code>\ud83d\udce6 Insert Batch (>1000)</code>.</li>\n                            <li>Local reflection is instant (&lt;50ms).</li>\n                            <li>Observe ~5s WAN replication delay before arrival on peer.</li>\n                            <li>Compare IST timestamps.</li>\n                        </ol>\n                    </div>\n\n                    <!-- Exercise 4 -->\n                    <div style=\"background: #f8fafc; padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1;\">\n                        <div style=\"font-weight: bold; color: #0f172a; font-size: 12px; margin-bottom: 4px;\">\n                            \ud83d\udcca Exercise 4: Matrix & Log Reset\n                        </div>\n                        <ol style=\"margin-left: 14px; margin-bottom: 0; padding-left: 0; font-size: 11px; color: #475569; line-height: 1.4;\">\n                            <li>Review socket metrics in Latency Matrix.</li>\n                            <li>Click <code>\ud83d\uddd1\ufe0f Reset / Clear All Records</code> to clear logs.</li>\n                        </ol>\n                    </div>\n                </div> <!-- End rhs-sidebar -->\n            </div> <!-- End layout-wrapper -->\n        </div> <!-- End card -->\n\n        <div class=\"footer\">\n            \u00a9 2026 <strong>NTMS Cloud Solutions</strong> \u2014 <a href=\"https://ntmscloud.in\" target=\"_blank\" rel=\"noopener\">ntmscloud.in</a> | Enterprise Azure BCDR Architecture\n        </div>\n    </div>\n\n    <script>\n        let lastRecordsJson = '';\n\n        function toggleRhsLabGuide() {\n            const wrapper = document.getElementById('main-layout-wrapper');\n            const sidebar = document.getElementById('rhs-lab-sidebar');\n            const btn = document.getElementById('toggle-rhs-btn');\n            \n            if (sidebar.style.display === 'none') {\n                sidebar.style.display = 'block';\n                wrapper.className = 'layout-wrapper with-sidebar';\n                if (btn) {\n                    btn.innerHTML = '\ud83d\udcd6 Hide Lab Instructions (RHS)';\n                    btn.style.background = '#e0f2fe';\n                    btn.style.color = '#0369a1';\n                    btn.style.borderColor = '#7dd3fc';\n                }\n            } else {\n                sidebar.style.display = 'none';\n                wrapper.className = 'layout-wrapper';\n                if (btn) {\n                    btn.innerHTML = '\ud83d\udcd6 Show Lab Instructions (RHS)';\n                    btn.style.background = '#fef3c7';\n                    btn.style.color = '#92400e';\n                    btn.style.borderColor = '#fde68a';\n                }\n            }\n        }\n\n        function switchBcdrMode(mode) {\n            fetch('/api/bcdr-mode', {\n                method: 'POST',\n                headers: { 'Content-Type': 'application/json' },\n                body: JSON.stringify({ bcdrMode: mode })\n            })\n            .then(res => res.json())\n            .then(data => {\n                fetchBcdrStatus();\n            });\n        }\n\n        function fetchBcdrStatus() {\n            fetch('/api/bcdr-status')\n                .then(res => res.json())\n                .then(bcdr => {\n                    document.getElementById('bcdr-mode-tag').innerText = bcdr.bcdrMode;\n                    const stName = bcdr.studentName || 'NTMS Student';\n                    document.getElementById('student-name-display').innerText = stName;\n                    document.querySelectorAll('.student-name-text').forEach(el => el.innerText = stName);\n\n                    const btnAp = document.getElementById('mode-btn-ap');\n                    const btnAa = document.getElementById('mode-btn-aa');\n                    if (btnAp && btnAa) {\n                        if (bcdr.bcdrMode === 'Active-Active') {\n                            btnAa.style.background = '#16a34a';\n                            btnAa.style.color = '#ffffff';\n                            btnAa.style.borderColor = '#16a34a';\n                            btnAp.style.background = '#ffffff';\n                            btnAp.style.color = '#475569';\n                            btnAp.style.borderColor = '#cbd5e1';\n                        } else {\n                            btnAp.style.background = '#0284c7';\n                            btnAp.style.color = '#ffffff';\n                            btnAp.style.borderColor = '#0284c7';\n                            btnAa.style.background = '#ffffff';\n                            btnAa.style.color = '#475569';\n                            btnAa.style.borderColor = '#cbd5e1';\n                        }\n                    }\n\n                    const isPrimary = false;\n                    const regionName = isPrimary ? bcdr.primaryLocation : bcdr.secondaryLocation;\n                    document.getElementById('current-region-name').innerText = (isPrimary ? 'Primary Region: ' : 'Secondary Region: ') + regionName;\n                    document.getElementById('lab-primary-loc').innerText = bcdr.primaryLocation;\n                    document.getElementById('lab-secondary-loc').innerText = bcdr.secondaryLocation;\n                    document.getElementById('flow-region-name').innerText = regionName;\n                    document.getElementById('nav-region-badge').innerText = (isPrimary ? 'PRIMARY REGION (' : 'SECONDARY REGION (') + regionName + ')';\n\n                    const roleBox = document.getElementById('role-status-box');\n                    const badge = document.getElementById('current-role-badge');\n                    const actionBtn = document.getElementById('role-action-btn');\n                    const input = document.getElementById('sync-data-input');\n                    const submitBtn = document.getElementById('submit-btn');\n                    const batchBtn = document.getElementById('batch-btn');\n\n                    if (bcdr.bcdrMode === 'Active-Active') {\n                        roleBox.className = 'role-box active-rw';\n                        badge.innerText = '\ud83d\udfe2 ACTIVE (ACTIVE-ACTIVE R/W)';\n                        document.getElementById('failover-control-area').style.display = 'none';\n                        input.disabled = false;\n                        submitBtn.disabled = false;\n                        batchBtn.disabled = false;\n                        input.placeholder = 'Enter test record (Active-Active R/W enabled)...';\n                    } else {\n                        document.getElementById('failover-control-area').style.display = 'block';\n                        if (bcdr.isCurrentActive) {\n                            roleBox.className = 'role-box active-rw';\n                            badge.innerText = '\ud83d\udfe2 ACTIVE (PRIMARY R/W ENABLED)';\n                            actionBtn.className = 'role-btn btn-failover';\n                            actionBtn.innerText = '\u26a1 Demote to Standby \u2014 Failover to ' + (isPrimary ? bcdr.secondaryLocation : bcdr.primaryLocation);\n                            input.disabled = false;\n                            submitBtn.disabled = false;\n                            batchBtn.disabled = false;\n                            input.placeholder = 'Enter test record (R/W Enabled)...';\n                        } else {\n                            roleBox.className = 'role-box passive-ro';\n                            badge.innerText = '\ud83d\udfe1 PASSIVE (STANDBY READ ONLY)';\n                            actionBtn.className = 'role-btn btn-failback';\n                            actionBtn.innerText = '\u26a1 Activate DR Failover \u2014 Promote ' + regionName + ' to Active (R/W)';\n                            input.disabled = true;\n                            submitBtn.disabled = true;\n                            batchBtn.disabled = true;\n                            input.placeholder = 'READ-ONLY MODE: Click \"Activate DR Failover\" above to enable R/W...';\n                        }\n                    }\n                }).catch(() => {});\n        }\n\n        function triggerRoleSwitch() {\n            fetch('/api/role-switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) })\n                .then(res => res.json())\n                .then(data => {\n                    fetchBcdrStatus();\n                    testApp();\n                });\n        }\n\n        function testApp() {\n            fetch('/api')\n                .then(async response => {\n                    const contentType = response.headers.get('content-type');\n                    if (contentType && contentType.includes('application/json')) {\n                        return response.json();\n                    } else {\n                        return { status: 'ALL_APP_VMS_DOWN', message: 'All App Tier VMs Offline (HTTP ' + response.status + ')' };\n                    }\n                })\n                .then(data => {\n                    const appBox = document.getElementById('app-box');\n                    const appBadge = document.getElementById('app-badge');\n                    const dbBox = document.getElementById('db-box');\n                    const dbBadge = document.getElementById('db-badge');\n                    const banner = document.getElementById('summary-banner');\n\n                    if (data.status === 'ALL_APP_VMS_DOWN') {\n                        document.getElementById('app-host').innerText = 'None';\n                        document.getElementById('app-ip').innerText = 'App VMs Unreachable';\n                        appBox.className = 'vm-box offline';\n                        appBadge.className = 'badge badge-error';\n                        appBadge.innerText = 'LOCAL APP VMs DOWN';\n\n                        document.getElementById('db-host').innerText = 'Unknown';\n                        document.getElementById('db-ip').innerText = 'App Tier Down';\n                        dbBox.className = 'vm-box offline';\n                        dbBadge.className = 'badge badge-error';\n                        dbBadge.innerText = 'UNREACHABLE';\n\n                        banner.className = 'status-banner banner-error';\n                        banner.innerHTML = '\ud83d\udd34 REGIONAL FAILURE: Web active, but local App VMs are down!';\n                        return;\n                    }\n\n                    const appVm = data.appVm || 'appvm-1';\n                    const appIp = data.appIp || '10.1.2.4';\n                    const dbVm = data.dbVm || 'dbvm-1';\n                    const dbIp = data.dbIp || '10.1.3.5';\n\n                    document.getElementById('app-host').innerText = appVm;\n                    document.getElementById('app-ip').innerText = appIp;\n                    document.getElementById('db-host').innerText = dbVm;\n                    document.getElementById('db-ip').innerText = dbIp;\n\n                    if (appVm.includes('-2') || data.failoverActive) {\n                        appBox.className = 'vm-box failover';\n                        appBadge.className = 'badge badge-warning';\n                        appBadge.innerText = 'FAILOVER (' + appVm + ')';\n                    } else {\n                        appBox.className = 'vm-box online';\n                        appBadge.className = 'badge badge-success';\n                        appBadge.innerText = 'PRIMARY (' + appVm + ')';\n                    }\n\n                    if (data.status === 'SUCCESS' && dbVm !== 'None') {\n                        if (data.failoverActive || dbVm.includes('-2')) {\n                            dbBox.className = 'vm-box failover';\n                            dbBadge.className = 'badge badge-warning';\n                            dbBadge.innerText = 'FAILOVER (' + dbVm + ')';\n                            banner.className = 'status-banner banner-failover';\n                            banner.innerHTML = '\u26a1 AUTOMATIC FAILOVER ACTIVE: Web \u2794 ' + appVm + ' (' + appIp + ') \u2794 ' + dbVm + ' (' + dbIp + ')';\n                        } else {\n                            dbBox.className = 'vm-box online';\n                            dbBadge.className = 'badge badge-success';\n                            dbBadge.innerText = 'PRIMARY (' + appVm + ')';\n                            banner.className = 'status-banner banner-success';\n                            banner.innerHTML = '\u2705 HEALTHY: Web \u2794 ' + appVm + ' \u2794 ' + dbVm + ' All Systems Normal!';\n                        }\n                    } else {\n                        dbBox.className = 'vm-box offline';\n                        dbBadge.className = 'badge badge-error';\n                        dbBadge.innerText = 'DB OFFLINE';\n                        banner.className = 'status-banner banner-error';\n                        banner.innerHTML = '\ud83d\udd34 CRITICAL: Web \u2794 ' + appVm + ' Active, but DB Tier is Unreachable!';\n                    }\n                })\n                .catch(err => {\n                    document.getElementById('summary-banner').innerHTML = '<div class=\"status-banner banner-error\">\ud83d\udd34 Network Error: ' + err + '</div>';\n                });\n        }\n\n        function resetRecords() {\n            if (!confirm('Are you sure you want to clear all database records across BOTH Primary and Secondary regions?')) return;\n            const msg = document.getElementById('sync-msg');\n            msg.style.color = '#dc2626';\n            msg.innerText = '\ud83d\uddd1\ufe0f Clearing database records across all regions...';\n            fetch('/api/records/reset', { method: 'POST' })\n                .then(res => res.json())\n                .then(data => {\n                    msg.style.color = '#16a34a';\n                    msg.innerText = '\u2705 All database records cleared across Primary and Secondary regions!';\n                    lastRecordsJson = '';\n                    fetchRecords();\n                })\n                .catch(err => {\n                    msg.style.color = '#dc2626';\n                    msg.innerText = '\ud83d\udd34 Error clearing records: ' + err;\n                });\n        }\n\n        function fetchRecords() {\n            fetch('/api/records')\n                .then(res => res.json())\n                .then(records => {\n                    if (Array.isArray(records)) {\n                        const validRecords = records.filter(r => typeof r === 'object' && r !== null && r.origin);\n                        const jsonStr = JSON.stringify(validRecords);\n                        if (jsonStr !== lastRecordsJson) {\n                            lastRecordsJson = jsonStr;\n                            let html = '';\n                            validRecords.forEach(r => {\n                                const recCount = r.count || 1;\n                                const isBatch = (recCount >= 1000);\n                                const originStr = (r.origin || '').toLowerCase();\n                                const isLocal = originStr.includes('p-') || originStr.includes('centralindia');\n                                const badgeClass = isBatch ? 'badge-purple' : (isLocal ? 'badge-success' : 'badge-warning');\n                                const statusText = isLocal ? '\ud83d\udfe2 Synchronous Lossless' : '\ud83d\udd35 WAN Replicated (~5s)';\n                                \n                                html += `<tr>\n                                    <td><strong><code>${r.id || 'NTMS-0000'}</code></strong></td>\n                                    <td><span style=\"font-size: 12px; color: #64748b;\">${r.timestamp || ''}</span></td>\n                                    <td><strong>${r.origin || 'Unknown Origin'}</strong></td>\n                                    <td><span style=\"font-weight: bold; color: ${isBatch ? '#7c3aed' : '#0f172a'}\">${recCount.toLocaleString()} Record${recCount > 1 ? 's' : ''}</span></td>\n                                    <td><code>${r.item || 'Item'}</code></td>\n                                    <td><span class=\"badge ${badgeClass}\">${statusText}</span></td>\n                                </tr>`;\n                            });\n                            document.getElementById('records-table-body').innerHTML = html || '<tr><td colspan=\"6\" style=\"text-align: center; color: #64748b;\">No database records logged yet.</td></tr>';\n                        }\n                    }\n                }).catch(err => console.error('fetchRecords error:', err));\n        }\n\n        function fetchLatencyMatrix() {\n            fetch('/api/latency')\n                .then(res => res.json())\n                .then(metrics => {\n                    if (Array.isArray(metrics)) {\n                        let html = '';\n                        metrics.forEach(m => {\n                            const isLocal = m.routeType.includes('Local');\n                            const isIntra = m.routeType.includes('Intra');\n                            const badgeClass = m.online ? (isLocal ? 'badge-success' : (isIntra ? 'badge-success' : 'badge-warning')) : 'badge-error';\n                            const statusText = m.online ? 'ONLINE' : 'OFFLINE';\n                            const pingColor = isLocal ? 'ping-green' : (isIntra ? 'ping-green' : 'ping-blue');\n                            const syncColor = isIntra ? 'ping-green' : 'ping-purple';\n                            \n                            html += `<tr>\n                                <td><strong><code>${m.name}</code></strong></td>\n                                <td>${m.region}</td>\n                                <td><code>${m.ip}</code> (${m.publicIp})</td>\n                                <td><span style=\"font-size: 12px; color: #475569;\">${m.routeType}</span></td>\n                                <td><span class=\"${pingColor}\">${m.latencyMs}</span></td>\n                                <td><span class=\"${syncColor}\">${m.recordSyncTime}</span></td>\n                            </tr>`;\n                        });\n                        document.getElementById('latency-matrix-body').innerHTML = html;\n                    }\n                }).catch(() => {});\n        }\n\n        function sendSyncData(count) {\n            const inputVal = document.getElementById('sync-data-input').value;\n            const recName = inputVal || (count >= 1000 ? 'Enterprise Batch Sync (1,250 Records)' : 'Standard Transaction Item');\n            const msg = document.getElementById('sync-msg');\n\n            msg.style.color = '#0284c7';\n            msg.innerText = count >= 1000 ? '\u23f3 Verifying DB reachability & submitting >1000 records batch...' : '\u23f3 Verifying DB reachability & submitting record...';\n\n            fetch('/api/sync', {\n                method: 'POST',\n                headers: { 'Content-Type': 'application/json' },\n                body: JSON.stringify({ record: recName, count: count })\n            })\n            .then(async res => {\n                const data = await res.json();\n                if (res.status === 403 || res.status === 503 || !res.ok || data.status !== 'REPLICATED') {\n                    msg.style.color = '#dc2626';\n                    msg.innerText = '\ud83d\udd34 ' + (data.message || 'Transaction Rejected: Database/App Tier is Offline or Unreachable!');\n                } else {\n                    msg.style.color = '#16a34a';\n                    msg.innerText = count >= 1000 ? '\u2705 Batch inserted! Reflected locally (<50ms). WAN Cross-Region Sync arrives in ~5 seconds!' : '\u2705 Record submitted & replicated globally!';\n                    document.getElementById('sync-data-input').value = '';\n                    fetchRecords();\n                    setTimeout(fetchRecords, 1000);\n                    setTimeout(fetchRecords, 3000);\n                    setTimeout(fetchRecords, 5500);\n                }\n            })\n            .catch(err => {\n                msg.style.color = '#dc2626';\n                msg.innerText = '\ud83d\udd34 Transaction Rejected: ' + err;\n            });\n        }\n\n        window.onload = function() {\n            fetchBcdrStatus();\n            testApp();\n            fetchRecords();\n            fetchLatencyMatrix();\n            setInterval(fetchBcdrStatus, 2000);\n            setInterval(fetchRecords, 1500);\n            setInterval(fetchLatencyMatrix, 5000);\n        };\n    </script>\n</body>\n</html>\n\nEOF\n\nsystemctl enable nginx\nsystemctl restart nginx\n\n# Automatic Let's Encrypt Certificate Retrieval for Azure FQDN\nMY_FQDN=$(curl -s -H \"Metadata:true\" \"http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01\" | jq -r 'if type==\"array\" then .[0].dnsSettings.fqdn else .dnsSettings.fqdn end // empty')\n\nif [ -n \"$MY_FQDN\" ]; then\n    certbot --nginx --non-interactive --agree-tos --register-unsafely-without-email -d \"$MY_FQDN\" || true\nfi\n",
+    "appCustomData": "#!/bin/bash\nexec > /var/log/custom-data.log 2>&1\nwhile fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do sleep 5; done\nDEBIAN_FRONTEND=noninteractive apt-get update -y\nDEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm netcat\n\nmkdir -p /opt\ncat << 'EOF' > /opt/bcdr_config.json\n{\n    \"bcdrMode\": \"Active-Passive\",\n    \"primaryLocation\": \"___PRIMARY_LOC___\",\n    \"secondaryLocation\": \"___SECONDARY_LOC___\",\n  \"studentName\": \"___STUDENT_NAME___\",\n    \"activeRegion\": \"primary\"\n}\nEOF\n\ncat << 'EOF' > /opt/app.js\nconst http = require('http');\nconst net = require('net');\nconst os = require('os');\nconst fs = require('fs');\n\nconst hostname = os.hostname();\nconst dbFile = '/tmp/records.json';\nconst stateFile = '/tmp/bcdr_state.json';\n\nconst primaryAppIps = ['10.1.2.4', '10.1.2.5'];\nconst secondaryAppIps = ['10.2.2.4'];\n\nlet bcdrConfig = {\n    bcdrMode: 'Active-Passive',\n    primaryLocation: 'centralindia',\n    secondaryLocation: 'australiaeast',\n    studentName: 'NTMS Student',\n    activeRegion: 'primary'\n};\n\nfunction sanitizeBcdrConfig() {\n    ['primaryLocation', 'secondaryLocation', 'studentName'].forEach(key => {\n        let val = bcdrConfig[key];\n        if (!val || typeof val !== 'string' || val.includes('[') || val.includes(']') || val.includes('___') || val.includes('parameters(')) {\n            if (key === 'studentName') bcdrConfig[key] = 'NTMS Student Workspace';\n            else if (key === 'primaryLocation') bcdrConfig[key] = 'centralindia';\n            else if (key === 'secondaryLocation') bcdrConfig[key] = 'australiaeast';\n        }\n    });\n}\n\nif (fs.existsSync('/opt/bcdr_config.json')) {\n    try {\n        const loaded = JSON.parse(fs.readFileSync('/opt/bcdr_config.json'));\n        if (loaded.primaryLocation) bcdrConfig.primaryLocation = loaded.primaryLocation;\n        if (loaded.secondaryLocation) bcdrConfig.secondaryLocation = loaded.secondaryLocation;\n        if (loaded.studentName) bcdrConfig.studentName = loaded.studentName;\n        if (loaded.bcdrMode) bcdrConfig.bcdrMode = loaded.bcdrMode;\n        if (loaded.activeRegion) bcdrConfig.activeRegion = loaded.activeRegion;\n    } catch(e) {}\n}\n\nif (fs.existsSync(stateFile)) {\n    try {\n        const savedState = JSON.parse(fs.readFileSync(stateFile));\n        Object.assign(bcdrConfig, savedState);\n    } catch(e) {}\n}\n\nsanitizeBcdrConfig();\nfs.writeFileSync(stateFile, JSON.stringify(bcdrConfig));\n\nconst defaultRecords = [\n    {\n        id: \"NTMS-1001\",\n        timestamp: new Date().toLocaleTimeString('en-US', { timeZone: 'Asia/Kolkata' }) + ' IST',\n        origin: bcdrConfig.primaryLocation + \" (\" + hostname + \")\",\n        count: 100,\n        item: \"Initial System Setup - Baseline Record\",\n        syncType: \"Lossless Baseline\"\n    }\n];\n\nif (!fs.existsSync(dbFile)) {\n    fs.writeFileSync(dbFile, JSON.stringify(defaultRecords));\n} else {\n    try {\n        let existing = JSON.parse(fs.readFileSync(dbFile));\n        if (Array.isArray(existing)) {\n            existing = existing.filter(r => typeof r === 'object' && r !== null && r.origin);\n            if (existing.length === 0) existing = defaultRecords;\n            fs.writeFileSync(dbFile, JSON.stringify(existing));\n        } else {\n            fs.writeFileSync(dbFile, JSON.stringify(defaultRecords));\n        }\n    } catch(e) {\n        fs.writeFileSync(dbFile, JSON.stringify(defaultRecords));\n    }\n}\n\nfunction probeSocket(host, port, timeoutMs) {\n    return new Promise((resolve) => {\n        const start = process.hrtime();\n        const s = new net.Socket();\n        s.setTimeout(timeoutMs);\n        s.on('connect', () => {\n            const diff = process.hrtime(start);\n            const ms = Math.round((diff[0] * 1e9 + diff[1]) / 1e6);\n            s.destroy();\n            resolve({ online: true, latencyMs: ms });\n        });\n        const errHandler = () => { s.destroy(); resolve({ online: false, latencyMs: -1 }); };\n        s.on('error', errHandler);\n        s.on('timeout', errHandler);\n        s.connect(port, host);\n    });\n}\n\nfunction probeDB(host, port, timeoutMs) {\n    return new Promise((resolve, reject) => {\n        const s = new net.Socket();\n        s.setTimeout(timeoutMs);\n        s.on('connect', () => { s.destroy(); resolve(host); });\n        const errHandler = (err) => { s.destroy(); reject(err); };\n        s.on('error', errHandler);\n        s.on('timeout', errHandler);\n        s.connect(port, host);\n    });\n}\n\n// Replicate immediately to local intra-region VMs, and with 5s delay to cross-region WAN VMs\nfunction resetAllPeers() {\n    try { fs.writeFileSync(dbFile, JSON.stringify([])); } catch(e) {}\n    const allAppIps = ['10.1.2.4', '10.1.2.5', '10.2.2.4'];\n    allAppIps.forEach(targetIp => {\n        const req = http.request({\n            hostname: targetIp,\n            port: 4000,\n            path: '/api/peer-reset',\n            method: 'POST',\n            headers: { 'Content-Type': 'application/json' },\n            timeout: 2000\n        });\n        req.on('error', () => {});\n        req.write(JSON.stringify({ action: 'RESET' }));\n        req.end();\n    });\n}\n\nfunction verifyTierHealth() {\n    const isPrimaryVM = hostname.includes('-p');\n    // Strictly probe LOCAL regional DB tier VMs only to prevent accepting records when local DB is down\n    const localDbIps = isPrimaryVM ? ['10.1.3.5', '10.1.3.4'] : ['10.2.3.5', '10.2.3.4'];\n    const localAppIps = isPrimaryVM ? ['10.1.2.4', '10.1.2.5'] : ['10.2.2.4'];\n\n    const dbCheck = probeDB(localDbIps[0], 5432, 600)\n        .catch(() => {\n            if (localDbIps[1]) return probeDB(localDbIps[1], 5432, 600);\n            return Promise.reject(new Error('Local DB Offline'));\n        });\n\n    const appCheck = probeSocket(localAppIps[0], 4000, 600)\n        .then(r => r.online ? localAppIps[0] : Promise.reject(new Error('Local App Offline')))\n        .catch(() => {\n            if (localAppIps[1]) {\n                return probeSocket(localAppIps[1], 4000, 600).then(r => r.online ? localAppIps[1] : Promise.reject(new Error('Local App Offline')));\n            }\n            return Promise.reject(new Error('Local App Offline'));\n        });\n\n    return Promise.all([dbCheck, appCheck]);\n}\n\nfunction replicateWithDemoDelay(recordObj) {\n    const isPrimaryVM = hostname.includes('-p');\n    const localGroup = isPrimaryVM ? primaryAppIps : secondaryAppIps;\n    const remoteGroup = isPrimaryVM ? secondaryAppIps : primaryAppIps;\n\n    // 1. Immediate Local Replicate (<50ms - Lossless Synchronous)\n    localGroup.forEach(targetIp => {\n        const req = http.request({\n            hostname: targetIp,\n            port: 4000,\n            path: '/api/peer-replicate',\n            method: 'POST',\n            headers: { 'Content-Type': 'application/json' },\n            timeout: 1000\n        });\n        req.on('error', () => {});\n        req.write(JSON.stringify({ recordObj: recordObj }));\n        req.end();\n    });\n\n    // 2. Delayed Cross-Region Replicate (~5000ms - Asynchronous WAN)\n    const delayMs = recordObj.count >= 1000 ? 5000 : 3000;\n    setTimeout(() => {\n        remoteGroup.forEach(targetIp => {\n            const req = http.request({\n                hostname: targetIp,\n                port: 4000,\n                path: '/api/peer-replicate',\n                method: 'POST',\n                headers: { 'Content-Type': 'application/json' },\n                timeout: 2000\n            });\n            req.on('error', () => {});\n            req.write(JSON.stringify({ recordObj: recordObj }));\n            req.end();\n        });\n    }, delayMs);\n}\n\nconst server = http.createServer((req, res) => {\n    res.setHeader('Access-Control-Allow-Origin', '*');\n    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');\n\n    if (req.method === 'OPTIONS') {\n        res.writeHead(200); res.end(); return;\n    }\n\n    const isPrimaryRegionVM = hostname.includes('-p');\n    const isCurrentActive = bcdrConfig.bcdrMode === 'Active-Active' || \n                            (bcdrConfig.bcdrMode === 'Active-Passive' && \n                             ((bcdrConfig.activeRegion === 'primary' && isPrimaryRegionVM) ||\n                              (bcdrConfig.activeRegion === 'secondary' && !isPrimaryRegionVM)));\n\n        if (req.url === '/api/bcdr-mode' && req.method === 'POST') {\n        let body = '';\n        req.on('data', chunk => body += chunk);\n        req.on('end', () => {\n            try {\n                const data = JSON.parse(body || '{}');\n                if (data.bcdrMode) {\n                    bcdrConfig.bcdrMode = data.bcdrMode;\n                    fs.writeFileSync(stateFile, JSON.stringify(bcdrConfig));\n                    const allAppIps = ['10.1.2.4', '10.1.2.5', '10.2.2.4'];\n                    allAppIps.forEach(targetIp => {\n                        const r = http.request({\n                            hostname: targetIp,\n                            port: 4000,\n                            path: '/api/peer-mode',\n                            method: 'POST',\n                            headers: { 'Content-Type': 'application/json' },\n                            timeout: 2000\n                        });\n                        r.on('error', () => {});\n                        r.write(JSON.stringify({ bcdrMode: data.bcdrMode }));\n                        r.end();\n                    });\n                }\n                res.writeHead(200, { 'Content-Type': 'application/json' });\n                res.end(JSON.stringify({ status: 'MODE_UPDATED', bcdrConfig: bcdrConfig }));\n            } catch(e) { res.writeHead(400); res.end('Invalid'); }\n        });\n        return;\n    }\n\n    if (req.url === '/api/peer-mode' && req.method === 'POST') {\n        let body = '';\n        req.on('data', chunk => body += chunk);\n        req.on('end', () => {\n            try {\n                const data = JSON.parse(body || '{}');\n                if (data.bcdrMode) {\n                    bcdrConfig.bcdrMode = data.bcdrMode;\n                    fs.writeFileSync(stateFile, JSON.stringify(bcdrConfig));\n                }\n                res.writeHead(200); res.end('OK');\n            } catch(e) { res.writeHead(400); res.end('Invalid'); }\n        });\n        return;\n    }\n\n    if (req.url === '/api/bcdr-status') {\n        sanitizeBcdrConfig();\n        res.writeHead(200, { 'Content-Type': 'application/json' });\n        res.end(JSON.stringify({\n            bcdrMode: bcdrConfig.bcdrMode,\n            primaryLocation: bcdrConfig.primaryLocation,\n            secondaryLocation: bcdrConfig.secondaryLocation,\n            studentName: bcdrConfig.studentName,\n            activeRegion: bcdrConfig.activeRegion,\n            isCurrentActive: isCurrentActive,\n            role: isCurrentActive ? 'ACTIVE_RW' : 'PASSIVE_READONLY'\n        }));\n        return;\n    }\n\n    if (req.url === '/api/role-switch' && req.method === 'POST') {\n        let body = '';\n        req.on('data', chunk => body += chunk);\n        req.on('end', () => {\n            try {\n                const data = JSON.parse(body || '{}');\n                const newActive = data.targetActive || (bcdrConfig.activeRegion === 'primary' ? 'secondary' : 'primary');\n                bcdrConfig.activeRegion = newActive;\n                fs.writeFileSync(stateFile, JSON.stringify(bcdrConfig));\n                \n                // Replicate state switch to all peer app VMs\n                [...primaryAppIps, ...secondaryAppIps].forEach(ip => {\n                    const r = http.request({ hostname: ip, port: 4000, path: '/api/peer-state-sync', method: 'POST', headers: { 'Content-Type': 'application/json' } });\n                    r.on('error', () => {});\n                    r.write(JSON.stringify({ activeRegion: newActive }));\n                    r.end();\n                });\n                \n                res.writeHead(200, { 'Content-Type': 'application/json' });\n                res.end(JSON.stringify({ status: 'ROLE_SWITCHED', activeRegion: newActive }));\n            } catch(e) {\n                res.writeHead(400); res.end('Invalid');\n            }\n        });\n        return;\n    }\n\n    if (req.url === '/api/peer-state-sync' && req.method === 'POST') {\n        let body = '';\n        req.on('data', chunk => body += chunk);\n        req.on('end', () => {\n            try {\n                const data = JSON.parse(body || '{}');\n                if (data.activeRegion) {\n                    bcdrConfig.activeRegion = data.activeRegion;\n                    fs.writeFileSync(stateFile, JSON.stringify(bcdrConfig));\n                }\n                res.writeHead(200); res.end('OK');\n            } catch(e) { res.writeHead(400); res.end('Invalid'); }\n        });\n        return;\n    }\n\n    if (req.url === '/api/latency') {\n        const webVmList = [\n            { name: 'webvm-p-1', region: `Primary (${bcdrConfig.primaryLocation})`, ip: '10.1.1.4', publicIp: '52.172.226.148' },\n            { name: 'webvm-p-2', region: `Primary (${bcdrConfig.primaryLocation})`, ip: '10.1.1.5', publicIp: 'Internal Subnet' },\n            { name: 'webvm-s-1', region: `Secondary (${bcdrConfig.secondaryLocation})`, ip: '10.2.1.4', publicIp: '20.92.111.8 (DR Standby)' }\n        ];\n\n        Promise.all(webVmList.map(vm => {\n            return probeSocket(vm.ip, 80, 1500).then(r => {\n                const isLocalVM = (vm.ip === '10.1.1.4' && isPrimaryRegionVM) || (vm.ip === '10.2.1.4' && !isPrimaryRegionVM);\n                const isIntraRegion = (vm.ip.startsWith('10.1.') && isPrimaryRegionVM) || (vm.ip.startsWith('10.2.') && !isPrimaryRegionVM);\n                \n                return {\n                    name: vm.name,\n                    region: vm.region,\n                    ip: vm.ip,\n                    publicIp: vm.publicIp,\n                    online: r.online,\n                    latencyMs: r.latencyMs < 0 ? 'Offline' : (r.latencyMs === 0 ? '<1 ms' : r.latencyMs + ' ms'),\n                    routeType: isLocalVM ? 'Active Local VM' : (isIntraRegion ? 'Intra-Region VNet Subnet' : 'Cross-Region VNet Peer (WAN)'),\n                    recordSyncTime: isLocalVM ? '0 ms (Local Host)' : (isIntraRegion ? '< 50 ms (Lossless Sync)' : '~ 5,000 ms (5.0s WAN Delay)'),\n                    consistencyModel: isIntraRegion ? 'Lossless Synchronous' : 'Asynchronous Replication'\n                };\n            });\n        })).then(metrics => {\n            res.writeHead(200, { 'Content-Type': 'application/json' });\n            res.end(JSON.stringify(metrics));\n        });\n        return;\n    }\n\n        if (req.url === '/api/records/reset' && req.method === 'POST') {\n        resetAllPeers();\n        res.writeHead(200, { 'Content-Type': 'application/json' });\n        res.end(JSON.stringify({ status: 'RESET_COMPLETE', message: 'All database records cleared across primary and secondary regions.' }));\n        return;\n    }\n\n    if (req.url === '/api/peer-reset' && req.method === 'POST') {\n        try { fs.writeFileSync(dbFile, JSON.stringify([])); } catch(e) {}\n        res.writeHead(200, { 'Content-Type': 'application/json' });\n        res.end(JSON.stringify({ status: 'PEER_RESET_OK' }));\n        return;\n    }\n\n    if (req.url === '/api/records') {\n        try {\n            let records = JSON.parse(fs.readFileSync(dbFile));\n            if (Array.isArray(records)) {\n                records = records.filter(r => typeof r === 'object' && r !== null && r.origin);\n            } else {\n                records = defaultRecords;\n            }\n            res.writeHead(200, { 'Content-Type': 'application/json' });\n            res.end(JSON.stringify(records));\n        } catch(e) {\n            res.writeHead(200, { 'Content-Type': 'application/json' });\n            res.end(JSON.stringify(defaultRecords));\n        }\n        return;\n    }\n\n    if (req.url === '/api/sync' && req.method === 'POST') {\n        if (!isCurrentActive) {\n            res.writeHead(403, { 'Content-Type': 'application/json' });\n            res.end(JSON.stringify({\n                status: 'FORBIDDEN_READONLY',\n                message: `This region (${isPrimaryRegionVM ? bcdrConfig.primaryLocation : bcdrConfig.secondaryLocation}) is currently PASSIVE (Standby Read-Only). Click 'Activate DR Failover' above to promote to Active R/W.`\n            }));\n            return;\n        }\n\n        let body = '';\n        req.on('data', chunk => body += chunk);\n        req.on('end', () => {\n            try {\n                const data = JSON.parse(body || '{}');\n                const recName = data.record || 'Order #Batch';\n                const recCount = data.count || 1;\n                \n                // Guard: Verify BOTH App Tier and DB Tier reachability before accepting transaction\n                verifyTierHealth()\n                    .then(([dbHost, appHost]) => {\n                        const recordObj = {\n                            id: \"NTMS-\" + Math.floor(1000 + Math.random() * 9000),\n                            timestamp: new Date().toLocaleTimeString('en-US', { timeZone: 'Asia/Kolkata' }) + ' IST',\n                            origin: (isPrimaryRegionVM ? bcdrConfig.primaryLocation : bcdrConfig.secondaryLocation) + \" (\" + hostname + \")\",\n                            count: recCount,\n                            item: recName,\n                            syncType: recCount >= 1000 ? \"Large Batch (>1000 Records - 5s WAN Delay)\" : \"Standard Transaction\"\n                        };\n\n                        let records = [];\n                        try { records = JSON.parse(fs.readFileSync(dbFile)); } catch(e) {}\n                        records.unshift(recordObj);\n                        if (records.length > 15) records = records.slice(0, 15);\n                        fs.writeFileSync(dbFile, JSON.stringify(records));\n                        \n                        replicateWithDemoDelay(recordObj);\n\n                        res.writeHead(200, { 'Content-Type': 'application/json' });\n                        res.end(JSON.stringify({ status: 'REPLICATED', recordObj: recordObj }));\n                    })\n                    .catch(() => {\n                        res.writeHead(503, { 'Content-Type': 'application/json' });\n                        res.end(JSON.stringify({\n                            status: 'INFRA_UNREACHABLE',\n                            message: '\ud83d\udd34 TRANSACTION REJECTED: App Tier or DB Tier VMs are Offline / Unreachable! (Cannot write records when App/DB servers are stopped).'\n                        }));\n                    });\n            } catch(e) {\n                res.writeHead(400); res.end('Invalid');\n            }\n        });\n        return;\n    }\n\n    if (req.url === '/api/peer-replicate' && req.method === 'POST') {\n        let body = '';\n        req.on('data', chunk => body += chunk);\n        req.on('end', () => {\n            try {\n                const data = JSON.parse(body || '{}');\n                if (data.recordObj) {\n                    verifyTierHealth().then(() => {\n                        let records = [];\n                        try { records = JSON.parse(fs.readFileSync(dbFile)); } catch(e) {}\n                        const exists = records.some(r => r.id === data.recordObj.id);\n                        if (!exists) {\n                            const localRecord = Object.assign({}, data.recordObj, {\n                                timestamp: new Date().toLocaleTimeString('en-US', { timeZone: 'Asia/Kolkata' }) + ' IST'\n                            });\n                            records.unshift(localRecord);\n                            if (records.length > 15) records = records.slice(0, 15);\n                            fs.writeFileSync(dbFile, JSON.stringify(records));\n                        }\n                        res.writeHead(200); res.end('OK');\n                    }).catch(() => {\n                        res.writeHead(503); res.end('App/DB Unreachable');\n                    });\n                } else {\n                    res.writeHead(200); res.end('OK');\n                }\n            } catch(e) { res.writeHead(400); res.end('Invalid'); }\n        });\n        return;\n    }\n\n    if (isPrimaryRegionVM) {\n        // Primary Region (10.1.3.4 = dbvm-p-1, 10.1.3.5 = dbvm-p-2)\n        const primaryDb = '10.1.3.4';\n        const secondaryDb = '10.1.3.5';\n        const crossDb = '10.2.3.4';\n\n        probeDB(primaryDb, 5432, 1000)\n            .then(() => {\n                res.writeHead(200, { 'Content-Type': 'application/json' });\n                res.end(JSON.stringify({\n                    status: 'SUCCESS',\n                    appVm: hostname,\n                    appIp: req.socket.localAddress,\n                    dbVm: 'dbvm-p-1',\n                    dbIp: primaryDb,\n                    failoverActive: false,\n                    message: 'Primary DB Active (dbvm-p-1)'\n                }));\n            })\n            .catch(() => {\n                return probeDB(secondaryDb, 5432, 1000)\n                    .then(() => {\n                        res.writeHead(200, { 'Content-Type': 'application/json' });\n                        res.end(JSON.stringify({\n                            status: 'SUCCESS',\n                            appVm: hostname,\n                            appIp: req.socket.localAddress,\n                            dbVm: 'dbvm-p-2',\n                            dbIp: secondaryDb,\n                            failoverActive: true,\n                            message: 'AUTOMATIC FAILOVER ACTIVE: Primary DB dbvm-p-1 Down -> Failover to dbvm-p-2'\n                        }));\n                    })\n                    .catch(() => {\n                        return probeDB(crossDb, 5432, 1000)\n                            .then(() => {\n                                res.writeHead(200, { 'Content-Type': 'application/json' });\n                                res.end(JSON.stringify({\n                                    status: 'SUCCESS',\n                                    appVm: hostname,\n                                    appIp: req.socket.localAddress,\n                                    dbVm: 'dbvm-s-1 (Cross-Region)',\n                                    dbIp: crossDb,\n                                    failoverActive: true,\n                                    message: 'Cross-Region DB Failover Active over VNet Peering'\n                                }));\n                            })\n                            .catch(() => {\n                                res.writeHead(200, { 'Content-Type': 'application/json' });\n                                res.end(JSON.stringify({\n                                    status: 'PARTIAL_ERROR',\n                                    appVm: hostname,\n                                    appIp: req.socket.localAddress,\n                                    dbVm: 'None',\n                                    dbIp: 'Unreachable',\n                                    failoverActive: true,\n                                    message: 'All DB VMs Unreachable'\n                                }));\n                            });\n                    });\n            });\n    } else {\n        // Secondary DR Region (10.2.3.4 = dbvm-s-1)\n        const primaryDb = '10.2.3.4';\n        const crossDb1 = '10.1.3.4';\n        const crossDb2 = '10.1.3.5';\n\n        probeDB(primaryDb, 5432, 1000)\n            .then(() => {\n                res.writeHead(200, { 'Content-Type': 'application/json' });\n                res.end(JSON.stringify({\n                    status: 'SUCCESS',\n                    appVm: hostname,\n                    appIp: req.socket.localAddress,\n                    dbVm: 'dbvm-s-1',\n                    dbIp: primaryDb,\n                    failoverActive: false,\n                    message: 'Secondary DR Region DB Active (dbvm-s-1)'\n                }));\n            })\n            .catch(() => {\n                return probeDB(crossDb1, 5432, 1000)\n                    .then(() => {\n                        res.writeHead(200, { 'Content-Type': 'application/json' });\n                        res.end(JSON.stringify({\n                            status: 'SUCCESS',\n                            appVm: hostname,\n                            appIp: req.socket.localAddress,\n                            dbVm: 'dbvm-p-1 (Cross-Region)',\n                            dbIp: crossDb1,\n                            failoverActive: true,\n                            message: 'Cross-Region DB Failover Active (dbvm-p-1)'\n                        }));\n                    })\n                    .catch(() => {\n                        return probeDB(crossDb2, 5432, 1000)\n                            .then(() => {\n                                res.writeHead(200, { 'Content-Type': 'application/json' });\n                                res.end(JSON.stringify({\n                                    status: 'SUCCESS',\n                                    appVm: hostname,\n                                    appIp: req.socket.localAddress,\n                                    dbVm: 'dbvm-p-2 (Cross-Region)',\n                                    dbIp: crossDb2,\n                                    failoverActive: true,\n                                    message: 'Cross-Region DB Failover Active (dbvm-p-2)'\n                                }));\n                            })\n                            .catch(() => {\n                                res.writeHead(200, { 'Content-Type': 'application/json' });\n                                res.end(JSON.stringify({\n                                    status: 'PARTIAL_ERROR',\n                                    appVm: hostname,\n                                    appIp: req.socket.localAddress,\n                                    dbVm: 'None',\n                                    dbIp: 'Unreachable',\n                                    failoverActive: true,\n                                    message: 'All DB VMs Unreachable'\n                                }));\n                            });\n                    });\n            });\n    }\n});\n\n\nfunction syncPeerRecords() {\n    verifyTierHealth().then(() => {\n        const isPrimaryVM = hostname.includes('-p');\n        const peerIps = isPrimaryVM ? ['10.2.2.4', '10.1.2.5'] : ['10.1.2.4', '10.1.2.5'];\n\n        let localRecords = [];\n        try { localRecords = JSON.parse(fs.readFileSync(dbFile)); } catch(e) {}\n        if (!Array.isArray(localRecords)) localRecords = [];\n\n        peerIps.forEach(targetIp => {\n            const req = http.request({\n                hostname: targetIp,\n                port: 4000,\n                path: '/api/records',\n                method: 'GET',\n                timeout: 2000\n            }, res => {\n                let body = '';\n                res.on('data', chunk => body += chunk);\n                res.on('end', () => {\n                    try {\n                        const peerRecords = JSON.parse(body);\n                        if (Array.isArray(peerRecords) && peerRecords.length > 0) {\n                            let updated = false;\n                            peerRecords.forEach(pRec => {\n                                if (pRec && pRec.id && pRec.origin) {\n                                    const exists = localRecords.some(r => r.id === pRec.id);\n                                    if (!exists) {\n                                        localRecords.push({\n                                            id: pRec.id,\n                                            timestamp: pRec.timestamp,\n                                            origin: pRec.origin,\n                                            count: pRec.count || 1,\n                                            item: pRec.item || 'Synced Record',\n                                            syncType: pRec.syncType || 'Peer Sync'\n                                        });\n                                        updated = true;\n                                    }\n                                }\n                            });\n                            if (updated) {\n                                if (localRecords.length > 15) localRecords = localRecords.slice(0, 15);\n                                fs.writeFileSync(dbFile, JSON.stringify(localRecords));\n                            }\n                        }\n                    } catch(e) {}\n                });\n            });\n            req.on('error', () => {});\n            req.end();\n        });\n    }).catch(() => {});\n}\n\nsetInterval(syncPeerRecords, 5000);\n\nserver.listen(4000, '0.0.0.0', () => console.log('Listening on 4000'));\n\nEOF\n\ncat << 'EOF' > /etc/systemd/system/apptier.service\n[Unit]\nDescription=3-Tier App Service BCDR High Availability\nAfter=network.target\n\n[Service]\nExecStart=/usr/bin/node /opt/app.js\nRestart=always\nUser=root\n\n[Install]\nWantedBy=multi-user.target\nEOF\n\nsystemctl daemon-reload\nsystemctl enable apptier\nsystemctl restart apptier\n",
+    "dbCustomData": "#!/bin/bash\nexec > /var/log/custom-data.log 2>&1\nwhile fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do sleep 5; done\nDEBIAN_FRONTEND=noninteractive apt-get update -y\nDEBIAN_FRONTEND=noninteractive apt-get install -y postgresql postgresql-contrib\n\nCONF=$(find /etc/postgresql/ -name postgresql.conf)\nHBA=$(find /etc/postgresql/ -name pg_hba.conf)\n\nif [ -n \"$CONF\" ]; then\n    sed -i \"s/#listen_addresses = 'localhost'/listen_addresses = '*'/g\" \"$CONF\"\n    sed -i \"s/listen_addresses = 'localhost'/listen_addresses = '*'/g\" \"$CONF\"\nfi\n\nif [ -n \"$HBA\" ]; then\n    sed -i '/123/d' \"$HBA\"\n    echo \"host all all 0.0.0.0/0 trust\" >> \"$HBA\"\nfi\n\nsystemctl enable postgresql\nsystemctl restart postgresql\n"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('webNsgNameP')]",
+      "location": "[parameters('primaryLocation')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-HTTP-Inbound",
+            "properties": {
+              "priority": 100,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "80"
+            }
+          },
+          {
+            "name": "Allow-HTTPS-Inbound",
+            "properties": {
+              "priority": 110,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "443"
+            }
+          },
+          {
+            "name": "Allow-SSH-Inbound",
+            "properties": {
+              "priority": 120,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('appNsgNameP')]",
+      "location": "[parameters('primaryLocation')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-Port4000-From-WebSubnet",
+            "properties": {
+              "priority": 100,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "[variables('webSubnetPrefixP')]",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "4000"
+            }
+          },
+          {
+            "name": "Allow-CrossRegion-AppSync",
+            "properties": {
+              "priority": 105,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "4000"
+            }
+          },
+          {
+            "name": "Allow-SSH-From-VNet",
+            "properties": {
+              "priority": 110,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('dbNsgNameP')]",
+      "location": "[parameters('primaryLocation')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-SQLPort-From-AppSubnet",
+            "properties": {
+              "priority": 100,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "[variables('appSubnetPrefixP')]",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "[string(parameters('dbPort'))]"
+            }
+          },
+          {
+            "name": "Allow-CrossRegion-DBSync",
+            "properties": {
+              "priority": 105,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "[string(parameters('dbPort'))]"
+            }
+          },
+          {
+            "name": "Allow-SSH-From-VNet",
+            "properties": {
+              "priority": 110,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('webNsgNameS')]",
+      "location": "[parameters('secondaryLocation')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-HTTP-Inbound",
+            "properties": {
+              "priority": 100,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "80"
+            }
+          },
+          {
+            "name": "Allow-HTTPS-Inbound",
+            "properties": {
+              "priority": 110,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "443"
+            }
+          },
+          {
+            "name": "Allow-SSH-Inbound",
+            "properties": {
+              "priority": 120,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('appNsgNameS')]",
+      "location": "[parameters('secondaryLocation')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-Port4000-From-WebSubnet",
+            "properties": {
+              "priority": 100,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "[variables('webSubnetPrefixS')]",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "4000"
+            }
+          },
+          {
+            "name": "Allow-CrossRegion-AppSync",
+            "properties": {
+              "priority": 105,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "4000"
+            }
+          },
+          {
+            "name": "Allow-SSH-From-VNet",
+            "properties": {
+              "priority": 110,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('dbNsgNameS')]",
+      "location": "[parameters('secondaryLocation')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-SQLPort-From-AppSubnet",
+            "properties": {
+              "priority": 100,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "[variables('appSubnetPrefixS')]",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "[string(parameters('dbPort'))]"
+            }
+          },
+          {
+            "name": "Allow-CrossRegion-DBSync",
+            "properties": {
+              "priority": 105,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "[string(parameters('dbPort'))]"
+            }
+          },
+          {
+            "name": "Allow-SSH-From-VNet",
+            "properties": {
+              "priority": 110,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('vnetPrimaryName')]",
+      "location": "[parameters('primaryLocation')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('webNsgNameP'))]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('appNsgNameP'))]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('dbNsgNameP'))]"
+      ],
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "[variables('vnetPrimaryPrefix')]"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "[variables('webSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('webSubnetPrefixP')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('webNsgNameP'))]"
+              }
+            }
+          },
+          {
+            "name": "[variables('appSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('appSubnetPrefixP')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('appNsgNameP'))]"
+              }
+            }
+          },
+          {
+            "name": "[variables('dbSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('dbSubnetPrefixP')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('dbNsgNameP'))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('vnetSecondaryName')]",
+      "location": "[parameters('secondaryLocation')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('webNsgNameS'))]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('appNsgNameS'))]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('dbNsgNameS'))]"
+      ],
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "[variables('vnetSecondaryPrefix')]"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "[variables('webSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('webSubnetPrefixS')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('webNsgNameS'))]"
+              }
+            }
+          },
+          {
+            "name": "[variables('appSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('appSubnetPrefixS')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('appNsgNameS'))]"
+              }
+            }
+          },
+          {
+            "name": "[variables('dbSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('dbSubnetPrefixS')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('dbNsgNameS'))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2023-09-01",
+      "name": "[format('{0}/{1}', variables('vnetPrimaryName'), 'peering-primary-to-secondary')]",
+      "location": "[parameters('primaryLocation')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetPrimaryName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetSecondaryName'))]"
+      ],
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "allowGatewayTransit": false,
+        "useRemoteGateways": false,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetSecondaryName'))]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2023-09-01",
+      "name": "[format('{0}/{1}', variables('vnetSecondaryName'), 'peering-secondary-to-primary')]",
+      "location": "[parameters('secondaryLocation')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetPrimaryName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetSecondaryName'))]"
+      ],
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "allowGatewayTransit": false,
+        "useRemoteGateways": false,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetPrimaryName'))]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2023-09-01",
+      "name": "[format('webvm-p-{0}-pip', add(copyIndex(), 1))]",
+      "location": "[parameters('primaryLocation')]",
+      "copy": {
+        "name": "webPipPrimaryCopy",
+        "count": "[parameters('vmsPerTier')]"
+      },
+      "sku": {
+        "name": "Standard"
+      },
+      "properties": {
+        "publicIPAllocationMethod": "Static",
+        "dnsSettings": {
+          "domainNameLabel": "[toLower(format('ntms-web-p{0}-{1}', add(copyIndex(), 1), uniqueString(resourceGroup().id, deployment().name, string(add(copyIndex(), 1)))))]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2023-09-01",
+      "name": "[format('webvm-s-{0}-pip', add(copyIndex(), 1))]",
+      "location": "[parameters('secondaryLocation')]",
+      "copy": {
+        "name": "webPipSecondaryCopy",
+        "count": 1
+      },
+      "sku": {
+        "name": "Standard"
+      },
+      "properties": {
+        "publicIPAllocationMethod": "Static",
+        "dnsSettings": {
+          "domainNameLabel": "[toLower(format('ntms-web-s{0}-{1}', add(copyIndex(), 1), uniqueString(resourceGroup().id, deployment().name, string(add(copyIndex(), 10)))))]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[format('webvm-p-{0}-nic', add(copyIndex(), 1))]",
+      "location": "[parameters('primaryLocation')]",
+      "copy": {
+        "name": "webNicPCopy",
+        "count": "[parameters('vmsPerTier')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetPrimaryName'))]",
+        "webPipPrimaryCopy"
+      ],
+      "properties": {
+        "enableIPForwarding": false,
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetPrimaryName'), variables('webSubnetName'))]"
+              },
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', format('webvm-p-{0}-pip', add(copyIndex(), 1)))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[format('webvm-s-{0}-nic', add(copyIndex(), 1))]",
+      "location": "[parameters('secondaryLocation')]",
+      "copy": {
+        "name": "webNicSCopy",
+        "count": 1
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetSecondaryName'))]",
+        "webPipSecondaryCopy"
+      ],
+      "properties": {
+        "enableIPForwarding": false,
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetSecondaryName'), variables('webSubnetName'))]"
+              },
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', format('webvm-s-{0}-pip', add(copyIndex(), 1)))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[format('appvm-p-{0}-nic', add(copyIndex(), 1))]",
+      "location": "[parameters('primaryLocation')]",
+      "copy": {
+        "name": "appNicPCopy",
+        "count": "[parameters('vmsPerTier')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetPrimaryName'))]"
+      ],
+      "properties": {
+        "enableIPForwarding": false,
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetPrimaryName'), variables('appSubnetName'))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[format('appvm-s-{0}-nic', add(copyIndex(), 1))]",
+      "location": "[parameters('secondaryLocation')]",
+      "copy": {
+        "name": "appNicSCopy",
+        "count": 1
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetSecondaryName'))]"
+      ],
+      "properties": {
+        "enableIPForwarding": false,
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetSecondaryName'), variables('appSubnetName'))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[format('dbvm-p-{0}-nic', add(copyIndex(), 1))]",
+      "location": "[parameters('primaryLocation')]",
+      "copy": {
+        "name": "dbNicPCopy",
+        "count": "[parameters('vmsPerTier')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetPrimaryName'))]"
+      ],
+      "properties": {
+        "enableIPForwarding": false,
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetPrimaryName'), variables('dbSubnetName'))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[format('dbvm-s-{0}-nic', add(copyIndex(), 1))]",
+      "location": "[parameters('secondaryLocation')]",
+      "copy": {
+        "name": "dbNicSCopy",
+        "count": 1
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetSecondaryName'))]"
+      ],
+      "properties": {
+        "enableIPForwarding": false,
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetSecondaryName'), variables('dbSubnetName'))]"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[format('webvm-p-{0}', add(copyIndex(), 1))]",
+      "location": "[parameters('primaryLocation')]",
+      "copy": {
+        "name": "webVmPCopy",
+        "count": "[parameters('vmsPerTier')]"
+      },
+      "dependsOn": [
+        "webNicPCopy"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[format('webvm-p-{0}', add(copyIndex(), 1))]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "adminPassword": "[parameters('adminPassword')]",
+          "linuxConfiguration": "[variables('linuxConfiguration')]",
+          "customData": "[base64(replace(replace(replace(variables('webCustomDataP'), '___PRIMARY_LOC___', parameters('primaryLocation')), '___SECONDARY_LOC___', parameters('secondaryLocation')), '___STUDENT_NAME___', parameters('studentName')))]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('linuxImage')]",
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('webvm-p-{0}-nic', add(copyIndex(), 1)))]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[format('webvm-s-{0}', add(copyIndex(), 1))]",
+      "location": "[parameters('secondaryLocation')]",
+      "copy": {
+        "name": "webVmSCopy",
+        "count": 1
+      },
+      "dependsOn": [
+        "webNicSCopy"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[format('webvm-s-{0}', add(copyIndex(), 1))]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "adminPassword": "[parameters('adminPassword')]",
+          "linuxConfiguration": "[variables('linuxConfiguration')]",
+          "customData": "[base64(replace(replace(replace(variables('webCustomDataS'), '___PRIMARY_LOC___', parameters('primaryLocation')), '___SECONDARY_LOC___', parameters('secondaryLocation')), '___STUDENT_NAME___', parameters('studentName')))]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('linuxImage')]",
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('webvm-s-{0}-nic', add(copyIndex(), 1)))]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[format('appvm-p-{0}', add(copyIndex(), 1))]",
+      "location": "[parameters('primaryLocation')]",
+      "copy": {
+        "name": "appVmPCopy",
+        "count": "[parameters('vmsPerTier')]"
+      },
+      "dependsOn": [
+        "appNicPCopy"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[format('appvm-p-{0}', add(copyIndex(), 1))]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "adminPassword": "[parameters('adminPassword')]",
+          "linuxConfiguration": "[variables('linuxConfiguration')]",
+          "customData": "[base64(replace(replace(replace(variables('appCustomData'), '___PRIMARY_LOC___', parameters('primaryLocation')), '___SECONDARY_LOC___', parameters('secondaryLocation')), '___STUDENT_NAME___', parameters('studentName')))]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('linuxImage')]",
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('appvm-p-{0}-nic', add(copyIndex(), 1)))]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[format('appvm-s-{0}', add(copyIndex(), 1))]",
+      "location": "[parameters('secondaryLocation')]",
+      "copy": {
+        "name": "appVmSCopy",
+        "count": 1
+      },
+      "dependsOn": [
+        "appNicSCopy"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[format('appvm-s-{0}', add(copyIndex(), 1))]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "adminPassword": "[parameters('adminPassword')]",
+          "linuxConfiguration": "[variables('linuxConfiguration')]",
+          "customData": "[base64(replace(replace(replace(variables('appCustomData'), '___PRIMARY_LOC___', parameters('primaryLocation')), '___SECONDARY_LOC___', parameters('secondaryLocation')), '___STUDENT_NAME___', parameters('studentName')))]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('linuxImage')]",
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('appvm-s-{0}-nic', add(copyIndex(), 1)))]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[format('dbvm-p-{0}', add(copyIndex(), 1))]",
+      "location": "[parameters('primaryLocation')]",
+      "copy": {
+        "name": "dbVmPCopy",
+        "count": "[parameters('vmsPerTier')]"
+      },
+      "dependsOn": [
+        "dbNicPCopy"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[format('dbvm-p-{0}', add(copyIndex(), 1))]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "adminPassword": "[parameters('adminPassword')]",
+          "linuxConfiguration": "[variables('linuxConfiguration')]",
+          "customData": "[base64(replace(replace(replace(variables('dbCustomData'), '___PRIMARY_LOC___', parameters('primaryLocation')), '___SECONDARY_LOC___', parameters('secondaryLocation')), '___STUDENT_NAME___', parameters('studentName')))]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('linuxImage')]",
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('dbvm-p-{0}-nic', add(copyIndex(), 1)))]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[format('dbvm-s-{0}', add(copyIndex(), 1))]",
+      "location": "[parameters('secondaryLocation')]",
+      "copy": {
+        "name": "dbVmSCopy",
+        "count": 1
+      },
+      "dependsOn": [
+        "dbNicSCopy"
+      ],
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[format('dbvm-s-{0}', add(copyIndex(), 1))]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "adminPassword": "[parameters('adminPassword')]",
+          "linuxConfiguration": "[variables('linuxConfiguration')]",
+          "customData": "[base64(replace(replace(replace(variables('dbCustomData'), '___PRIMARY_LOC___', parameters('primaryLocation')), '___SECONDARY_LOC___', parameters('secondaryLocation')), '___STUDENT_NAME___', parameters('studentName')))]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('linuxImage')]",
+          "osDisk": {
+            "createOption": "FromImage",
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('dbvm-s-{0}-nic', add(copyIndex(), 1)))]"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "primaryRegion": {
+      "type": "string",
+      "value": "[parameters('primaryLocation')]"
+    },
+    "secondaryRegion": {
+      "type": "string",
+      "value": "[parameters('secondaryLocation')]"
+    },
+    "trafficManagerPrimaryProbeInfo": {
+      "type": "string",
+      "value": "Add Primary Web VM Public IP to Traffic Manager / Front Door Endpoint Pool on Port 80"
+    },
+    "trafficManagerSecondaryProbeInfo": {
+      "type": "string",
+      "value": "Add Secondary Web VM Public IP to Traffic Manager / Front Door Endpoint Pool on Port 80"
+    },
+    "primaryWebFqdn": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', 'webvm-p-1-pip'), '2023-09-01').dnsSettings.fqdn]"
+    },
+    "primaryWebHttpsUrl": {
+      "type": "string",
+      "value": "[format('https://{0}', reference(resourceId('Microsoft.Network/publicIPAddresses', 'webvm-p-1-pip'), '2023-09-01').dnsSettings.fqdn)]"
+    },
+    "secondaryWebFqdn": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', 'webvm-s-1-pip'), '2023-09-01').dnsSettings.fqdn]"
+    },
+    "secondaryWebHttpsUrl": {
+      "type": "string",
+      "value": "[format('https://{0}', reference(resourceId('Microsoft.Network/publicIPAddresses', 'webvm-s-1-pip'), '2023-09-01').dnsSettings.fqdn)]"
+    }
+  }
+}
