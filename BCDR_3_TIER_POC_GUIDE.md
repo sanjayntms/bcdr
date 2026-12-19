@@ -1,5 +1,7 @@
 # ⚡ NTMS Cloud Solutions — Multi-Region BCDR 3-Tier Architecture PoC Guide
 
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fsanjayntms%2Fbcdr%2Fmaster%2Fbcdr_3tier.json)
+
 Official Website: [**ntmscloud.in**](https://ntmscloud.in)
 
 This repository contains the master ARM template [**`bcdr_3tier.json`**](./bcdr_3tier.json) and parameter file [**`bcdr_3tier.parameters.json`**](./bcdr_3tier.parameters.json) to deploy a complete **Multi-Region 3-Tier Application** (Web, App, DB tiers across 2 Azure Regions) with **Unique DNS FQDNs**, **Automated HTTPS (Let's Encrypt via Certbot)**, **Active-Passive (Disaster Recovery)** and **Active-Active (Multi-Region Performance Routing)** modes, **Strict Write Protection**, and **Automatic Record Reconciliation** for **Azure Traffic Manager** or **Azure Front Door**.
